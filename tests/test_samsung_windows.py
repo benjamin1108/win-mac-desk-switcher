@@ -59,6 +59,50 @@ public static class LogiHidppProbe {
     def test_no_monitor_action_if_hid_fails(self):
         self.assertNotIn('HDMI 2', self.run_switch('-IdleDP', fail=True))
 
+    def test_lg_override_runs_ddc_and_channel_2(self):
+        fake_ddc = self.root / 'fake-ddc.cmd'
+        fake_ddc.write_text('@echo off\r\nexit /b 0\r\n')
+        command = [POWERSHELL, '-NoProfile', '-NonInteractive', '-File', str(self.script),
+                   '-HidppPath', 'fake', '-LogPath', str(self.log), '-DelayAfterEachDeviceMs', '0',
+                   '-LgDisplay', '-SwitchCommand', str(fake_ddc)]
+        result = subprocess.run(command, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        log = self.log.read_text(encoding='utf-8-sig')
+        self.assertIn('slot 3 sent CHANGE_HOST target=1', log)
+        self.assertIn('slot 5 sent CHANGE_HOST target=1', log)
+        self.assertIn('fake-ddc.cmd', log)
+
+    def test_tizen_network_switch_and_sleeping_keyboard_tolerance(self):
+        (self.root / 'logi-hidpp-probe.ps1').write_text("""
+param([switch]$Library)
+Add-Type -TypeDefinition @'
+public static class LogiHidppProbe {
+    public static string HostsInfo(string path, int slot, int ms) { return "read only"; }
+    public static string ChangeHost(string path, int slot, int target, int ms) {
+        if (slot == 3) return "no reply sleeping";
+        return "sent CHANGE_HOST target=" + target;
+    }
+    public static string Ping(string path, int slot, int ms) { return "offline-or-unreachable error=0x04"; }
+}
+'@
+""")
+        (self.root / 'samsung-tizen-remote.ps1').write_text("""
+param([switch]$Library)
+Add-Type -TypeDefinition @'
+public class SamsungTizenConfig { public string host = "127.0.0.1"; public int port = 8002; public string targetInput = "HDMI2"; }
+public class SamsungSwitchResult { public bool Success; public string Method; public string Message; }
+public static class SamsungTizenRemote {
+    public static SamsungTizenConfig LoadConfig(string p) { return new SamsungTizenConfig(); }
+    public static SamsungSwitchResult SwitchToInput(SamsungTizenConfig c, string p, string t, int ms) {
+        return new SamsungSwitchResult { Success = true, Method = "mobilebff-direct", Message = "switched to " + t };
+    }
+}
+'@
+""")
+        log = self.run_switch()
+        self.assertIn('slot 5 sent CHANGE_HOST target=2', log)
+        self.assertIn('[mobilebff-direct] switched to HDMI2', log)
+
 
 if __name__ == '__main__':
     unittest.main()

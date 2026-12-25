@@ -29,7 +29,7 @@ readme="""三星 Odyssey G80SD 双机切换
 def wintext(data):
     return data.replace('\r\n','\n').replace('\n','\r\n')
 with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as z:
-    for file in ['scripts/logi-hidpp-probe.ps1','scripts/switch-to-mac-now.ps1']:
+    for file in ['scripts/logi-hidpp-probe.ps1','scripts/samsung-tizen-remote.ps1','scripts/switch-to-mac-now.ps1']:
         z.writestr(file,wintext((repo/file).read_text(encoding='utf-8-sig')).encode('utf-8-sig'))
     z.writestr('使用说明.txt',wintext(readme).encode('utf-8-sig'))
     for entry,opts in [('检查键鼠',' -DryRun'),('切到Mac',''),('切到Mac并让DP待机',' -IdleDP')]:
@@ -38,7 +38,7 @@ with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as z:
         z.writestr(entry+'.bat',wintext(cmd).encode('ascii'))
 with zipfile.ZipFile(output) as z:
     assert z.testzip() is None
-    assert len(z.namelist())==6
+    assert len(z.namelist())==7
     for f in z.namelist():
         print(f,len(z.read(f)))
         if f.endswith('.ps1'): assert z.read(f).startswith(b'\xef\xbb\xbf')

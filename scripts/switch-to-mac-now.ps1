@@ -7,7 +7,12 @@
     [ValidateRange(1, 3)]
     [int]$MouseTargetChannel,
     [switch]$SamsungG80SD,
+    [switch]$LgDisplay,
     [switch]$IdleDP,
+    [string]$SamsungTargetInput = 'HDMI2',
+    [string]$SamsungHost = '',
+    [string]$SamsungConfigPath = (Join-Path $env:LOCALAPPDATA 'WinMacSwitcher\samsung-tizen.json'),
+    [int]$SamsungTimeoutMs = 6000,
     [string]$HidppPath = '',
     [int]$HidppTimeoutMs = 1500,
     [int]$DelayAfterEachDeviceMs = 250,
@@ -63,13 +68,50 @@ function Initialize-Hidpp {
     Write-Log "HID++ 路径: $HidppPath"
 }
 
+function Invoke-SamsungNetworkSwitch {
+    $tizenScript = Join-Path $PSScriptRoot 'samsung-tizen-remote.ps1'
+    if (-not (Test-Path -LiteralPath $tizenScript)) {
+        Write-Log '未找到 samsung-tizen-remote.ps1，回退为等待 Mac HDMI-CEC 切源。若未切换，请用遥控器选择 HDMI 2。' '警告'
+        return $true
+    }
+
+    . $tizenScript -Library
+    $cfg = [SamsungTizenRemote]::LoadConfig($SamsungConfigPath)
+    if ($SamsungHost) { $cfg.host = $SamsungHost }
+    $desiredInput = if ($SamsungTargetInput) { $SamsungTargetInput } elseif ($cfg.targetInput) { $cfg.targetInput } else { 'HDMI2' }
+
+    if ($DryRun) {
+        try {
+            $sources = [SamsungTizenRemote]::GetExtSources($cfg, $SamsungConfigPath, $SamsungTimeoutMs)
+            $active = ($sources | Where-Object { $_.CurrentSource } | Select-Object -First 1)
+            $activeText = if ($active) { $active.Port } else { '未知/主页' }
+            Write-Log "演练模式: 三星 Tizen 网络连接正常 (host=$($cfg.host):$($cfg.port), 当前信号源=$activeText, 计划切向=$desiredInput)" '动作'
+            return $true
+        }
+        catch {
+            Write-Log "演练模式: 三星 Tizen 网络状态查询失败: $($_.Exception.Message)" '警告'
+            return $false
+        }
+    }
+
+    Write-Log "正在通过三星 Tizen 局域网接口将显示器切到 $desiredInput ..." '动作'
+    $swResult = [SamsungTizenRemote]::SwitchToInput($cfg, $SamsungConfigPath, $desiredInput, $SamsungTimeoutMs)
+    if ($swResult.Success) {
+        Write-Log "[$($swResult.Method)] $($swResult.Message)" '动作'
+        return $true
+    }
+
+    Write-Log "三星 Tizen 网络切源失败: $($swResult.Message)" '错误'
+    return $false
+}
+
 function Invoke-DisplaySwitch {
     if ($SamsungG80SD) {
-        Write-Log '三星 G80SD 由 Mac 在键鼠回连后请求 HDMI 2。若未切换，请用遥控器选择 HDMI 2。'
-        if (-not $IdleDP) { return $true }
+        $netOk = Invoke-SamsungNetworkSwitch
+        if (-not $IdleDP) { return $netOk }
         if ($DryRun) {
             Write-Log '演练模式下不会让 Windows 显示输出待机。'
-            return $true
+            return $netOk
         }
         # SC_MONITORPOWER affects every active output. Require one G80SD
         # on external DisplayPort, and two positively disconnected slots.
@@ -85,8 +127,8 @@ function Invoke-DisplaySwitch {
         Start-Sleep -Milliseconds 900
         foreach ($device in $HidppDevices) {
             $state = [LogiHidppProbe]::Ping($HidppPath, $device, 600)
-            if ($state -notlike 'offline-or-unreachable error=0x0[78]') {
-                Write-Log "未确认 slot $device 离线，保留当前显示输出。" '警告'
+            if ($state -notlike 'offline-or-unreachable error=0x0[478]') {
+                Write-Log "未确认 slot $device 离线 ($state)，保留当前显示输出。" '警告'
                 return $true
             }
         }
@@ -99,7 +141,7 @@ function Invoke-DisplaySwitch {
         $sent = [DeskSwitcher.Display]::SendMessageTimeout([IntPtr]0xffff, 0x112,
             [IntPtr]0xf170, [IntPtr]2, 2, 1000, [ref]$reply)
         Write-Log "已请求 Windows 显示输出待机。下次键鼠回连后移动鼠标可唤醒 DP。请求结果 $sent"
-        return ($sent -ne [IntPtr]::Zero)
+        return ($netOk -and ($sent -ne [IntPtr]::Zero))
     }
     if (-not (Test-Path -LiteralPath $SwitchCommand)) {
         Write-Log "找不到显示器切换程序: $SwitchCommand" '错误'
@@ -132,7 +174,8 @@ function Invoke-DisplaySwitch {
 }
 
 function Invoke-LogiSwitch {
-    $allOk = $true
+    $switchedCount = 0
+    $failedDevices = @()
     foreach ($device in $HidppDevices) {
         $channel = if ($device -eq 5 -and $MouseTargetChannel) { $MouseTargetChannel } else { $TargetChannel }
         $targetHostIndex = $channel - 1
@@ -140,12 +183,20 @@ function Invoke-LogiSwitch {
         if ($DryRun) {
             $info = [LogiHidppProbe]::HostsInfo($HidppPath, $device, $HidppTimeoutMs)
             Write-Log "演练模式: slot $device $info" '动作'
+            $switchedCount++
         }
         else {
             $result = [LogiHidppProbe]::ChangeHost($HidppPath, $device, $targetHostIndex, $HidppTimeoutMs)
-            Write-Log "slot $device $result" '动作'
             if ($result -notlike '已发送 CHANGE_HOST*' -and $result -notlike 'sent CHANGE_HOST*') {
-                $allOk = $false
+                Start-Sleep -Milliseconds 200
+                $result = [LogiHidppProbe]::ChangeHost($HidppPath, $device, $targetHostIndex, $HidppTimeoutMs)
+            }
+            Write-Log "slot $device $result" '动作'
+            if ($result -like '已发送 CHANGE_HOST*' -or $result -like 'sent CHANGE_HOST*') {
+                $switchedCount++
+            }
+            else {
+                $failedDevices += $device
             }
         }
 
@@ -154,7 +205,40 @@ function Invoke-LogiSwitch {
         }
     }
 
-    return $allOk
+    if ($failedDevices.Count -gt 0 -and $switchedCount -gt 0) {
+        Write-Log "slot $($failedDevices -join ',') 当前休眠或已离线，已有 $switchedCount 台设备成功切往 Mac，继续切换显示器。" '警告'
+    }
+
+    return ($switchedCount -gt 0)
+}
+
+if ($SamsungG80SD -and $LgDisplay) {
+    throw '不能同时指定 -SamsungG80SD 和 -LgDisplay。'
+}
+
+$autoDetectedMonitor = ''
+if (-not $SamsungG80SD -and -not $LgDisplay -and
+    -not $PSBoundParameters.ContainsKey('SwitchCommand') -and
+    -not $PSBoundParameters.ContainsKey('SwitchArguments')) {
+    try {
+        $activeMonitors = @(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorID -Filter 'Active=True' -ErrorAction Stop)
+        $monitorNames = @(
+            foreach ($m in $activeMonitors) {
+                if ($m.UserFriendlyName) {
+                    ([Text.Encoding]::ASCII.GetString([byte[]]$m.UserFriendlyName)).Trim([char]0)
+                }
+            }
+        ) | Where-Object { $_ }
+        if ($monitorNames) {
+            $autoDetectedMonitor = $monitorNames -join ', '
+            if ($monitorNames -match 'G80SD') {
+                $SamsungG80SD = $true
+            }
+        }
+    }
+    catch {
+        $autoDetectedMonitor = "WMI 查询失败: $($_.Exception.Message)"
+    }
 }
 
 if ($IdleDP -and (-not $SamsungG80SD -or $DisplayFirst -or ($HidppDevices -join ',') -ne '3,5')) {
@@ -164,7 +248,11 @@ if ($SamsungG80SD -and -not $MouseTargetChannel -and -not $PSBoundParameters.Con
     $MouseTargetChannel = 3
 }
 Write-Log "手动切换开始"
-Write-Log "目标信道=$TargetChannel; HID++ slots=$($HidppDevices -join ','); HID++超时=${HidppTimeoutMs}ms; 先切显示器=$DisplayFirst; 演练模式=$DryRun"
+if ($autoDetectedMonitor) {
+    Write-Log "显示器识别: $autoDetectedMonitor (三星G80SD模式=$SamsungG80SD)"
+}
+$mouseLog = if ($MouseTargetChannel) { $MouseTargetChannel } else { $TargetChannel }
+Write-Log "目标信道=$TargetChannel (鼠标=$mouseLog); HID++ slots=$($HidppDevices -join ','); HID++超时=${HidppTimeoutMs}ms; 三星G80SD=$SamsungG80SD; DP待机=$IdleDP; 先切显示器=$DisplayFirst; 演练模式=$DryRun"
 if (-not $SamsungG80SD) {
     Write-Log "显示器命令: `"$SwitchCommand`" $($SwitchArguments -join ' ')"
 }

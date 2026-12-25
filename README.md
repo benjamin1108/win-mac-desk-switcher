@@ -25,15 +25,18 @@ Windows 接 DisplayPort，Mac mini 接 HDMI 2。两台电脑的键鼠信道保�
 - **回到 Mac**。在 Windows 上用「切到Mac.bat」或手动将 Bolt 键盘切回 2 号信道、蓝牙 MX Master 4 切回 3 号信道。Mac 上的一次性进程最多等待 12 小时，检测到鼠标回连且核实键盘在 2 号信道后，直接选择 HDMI 2。局域网回切未确认时再请求 HDMI-CEC 回切。该进程不读取按键，重启后失效。
 - **实测范围**。这台 G80SD 上已实测单条命令切到 DP 和单条命令切回 HDMI 2，两个方向均独立回读成功，未操作键鼠。完整流程用替身测试，实机联动尚未验收。协议参考 [SamsungTV Smart 的 MobileBFF 实现](https://github.com/TheFab21/ha-samsungtv-smart/blob/84b924c8d7889756a03d94c7c58dfdc08d6e7832/custom_components/samsungtv_smart/api/mobilebff.py)。
 
-### Windows 键鼠工具及旧版兼容
+### Windows 键鼠与局域网直切工具
 
-在仓库根目录运行 `python3 scripts/build-samsung-windows.py` 可生成 `dist/三星G80SD-Windows.zip`。解压后先运行「检查键鼠.bat」。
+Windows 端直接运行根目录 `切到Mac.exe`（或下方脚本）即可自动通过 WMI 识别 `Odyssey G80SD`，将 Bolt 键盘（`slot 3`）切到 2 号信道、鼠标（`slot 5`）切到 3 号信道，并通过 `scripts/samsung-tizen-remote.ps1` 连接局域网 Tizen WebSocket（端口 `8002`）直接发出 `launch.extsource` 切到 `HDMI2` 且实时回读确认（直切异常时自动回退发送 `KEY_HDMI` 模拟遥控按键），因此即使 Mac 端未启动回切守护也能独立完成切屏。显示器地址、设备标识与授权 `token` 保存在本机 `%LOCALAPPDATA%\WinMacSwitcher\samsung-tizen.json`（不写入仓库），路由器换 IP 时自动扫描网段寻址。
 
-Windows PowerShell 的第一条命令只读检查，第二条切回 Mac。可选参数 `-IdleDP` 在双设备离线且只有一台确认通过 DP 连接的 G80SD 时，额外请求 Windows 让显示输出待机，便于下一次唤醒产生新信号。按系统策略可能触发锁屏。若鼠标重新配到 Mac 的 2 号信道，增加 `-MouseTargetChannel 2`。
+在仓库根目录运行 `python3 scripts/build-samsung-windows.py` 可生成 `dist/三星G80SD-Windows.zip`；Windows 上也可运行 `.\scripts\build-switch-to-mac-exe.ps1` 重新编译 `切到Mac.exe`。
+
+Windows PowerShell 常用命令（不带 `-SamsungG80SD` 也会自动识别 G80SD；可选 `-IdleDP` 在确认单台 DP G80SD 且双设备离线后让显示输出待机；若鼠标配在 2 号信道可加 `-MouseTargetChannel 2`）：
 
 ```powershell
-.\scripts\switch-to-mac-now.ps1 -SamsungG80SD -DryRun
-.\scripts\switch-to-mac-now.ps1 -SamsungG80SD
+.\scripts\samsung-tizen-remote.ps1 -Discover -Status
+.\scripts\switch-to-mac-now.ps1 -DryRun
+.\scripts\switch-to-mac-now.ps1
 ```
 
 LG ULTRAGEAR+ 保留 `input-alt 208`。三星的网络选源工具随 App 打包，构建需要支持 Swift 并发的 Xcode 命令行工具。脚本单独从源码运行时不会自动使用 App 内的工具。

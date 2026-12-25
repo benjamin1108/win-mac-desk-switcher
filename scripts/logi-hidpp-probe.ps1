@@ -145,6 +145,9 @@ public static class LogiHidppProbe
     static extern uint WaitForSingleObject(IntPtr hHandle, int dwMilliseconds);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForMultipleObjects(uint nCount, IntPtr[] lpHandles, bool bWaitAll, int dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CloseHandle(IntPtr hObject);
 
     [DllImport("hid.dll", SetLastError = true)]
@@ -231,47 +234,210 @@ public static class LogiHidppProbe
         }
     }
 
+    static string FindShortSiblingPath(string path, Device dev)
+    {
+        if (dev == null || dev.OutputReportByteLength < 20 || dev.UsagePage < 0xFF00) return null;
+        string instanceMarker = null;
+        int colIdx = path != null ? path.IndexOf("&col", StringComparison.OrdinalIgnoreCase) : -1;
+        if (colIdx > 0)
+        {
+            int hashAfterCol = path.IndexOf('#', colIdx);
+            if (hashAfterCol > 0)
+            {
+                int secondAmp = path.IndexOf('&', hashAfterCol + 1);
+                if (secondAmp > 0) secondAmp = path.IndexOf('&', secondAmp + 1);
+                if (secondAmp > hashAfterCol)
+                {
+                    instanceMarker = path.Substring(hashAfterCol, secondAmp - hashAfterCol + 1);
+                }
+            }
+        }
+
+        string fallback = null;
+        foreach (Device candidate in Enumerate())
+        {
+            if (candidate.VendorID == dev.VendorID &&
+                candidate.ProductID == dev.ProductID &&
+                candidate.UsagePage == dev.UsagePage &&
+                candidate.Usage == 0x0001 &&
+                candidate.InputReportByteLength == 7 &&
+                !string.Equals(candidate.Path, path, StringComparison.OrdinalIgnoreCase))
+            {
+                if (instanceMarker != null && candidate.Path.IndexOf(instanceMarker, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return candidate.Path;
+                }
+                if (fallback == null) fallback = candidate.Path;
+            }
+        }
+        return fallback;
+    }
+
+    static byte[] ExchangeReport(SafeFileHandle mainHandle, int mainInLen, SafeFileHandle shortHandle, byte[] output, int timeoutMs)
+    {
+        if (shortHandle == null || shortHandle.IsInvalid)
+        {
+            if (!WriteWithTimeout(mainHandle, output, 500)) return new byte[0];
+            return ReadWithTimeout(mainHandle, mainInLen, timeoutMs);
+        }
+
+        byte[] bufMain = new byte[mainInLen];
+        byte[] bufShort = new byte[7];
+        int readMain = 0, readShort = 0;
+        var ovMain = new NativeOverlapped { EventHandle = CreateEvent(IntPtr.Zero, true, false, null) };
+        var ovShort = new NativeOverlapped { EventHandle = CreateEvent(IntPtr.Zero, true, false, null) };
+        if (ovMain.EventHandle == IntPtr.Zero || ovShort.EventHandle == IntPtr.Zero)
+        {
+            if (ovMain.EventHandle != IntPtr.Zero) CloseHandle(ovMain.EventHandle);
+            if (ovShort.EventHandle != IntPtr.Zero) CloseHandle(ovShort.EventHandle);
+            return null;
+        }
+
+        bool pendingMain = false, pendingShort = false;
+        try
+        {
+            bool okMain = ReadFile(mainHandle, bufMain, bufMain.Length, out readMain, ref ovMain);
+            if (!okMain)
+            {
+                if (Marshal.GetLastWin32Error() == ERROR_IO_PENDING) pendingMain = true;
+            }
+            bool okShort = ReadFile(shortHandle, bufShort, bufShort.Length, out readShort, ref ovShort);
+            if (!okShort)
+            {
+                if (Marshal.GetLastWin32Error() == ERROR_IO_PENDING) pendingShort = true;
+            }
+
+            if (output != null)
+            {
+                if (!WriteWithTimeout(mainHandle, output, 500)) return new byte[0];
+            }
+
+            if (okMain && readMain > 0) return TrimBuffer(bufMain, readMain);
+            if (okShort && readShort > 0) return TrimBuffer(bufShort, readShort);
+
+            if (pendingMain && pendingShort)
+            {
+                IntPtr[] handles = new IntPtr[] { ovMain.EventHandle, ovShort.EventHandle };
+                uint wait = WaitForMultipleObjects(2, handles, false, timeoutMs);
+                if (wait == WAIT_OBJECT_0)
+                {
+                    pendingMain = false;
+                    if (GetOverlappedResult(mainHandle, ref ovMain, out readMain, false) && readMain > 0)
+                        return TrimBuffer(bufMain, readMain);
+                }
+                else if (wait == WAIT_OBJECT_0 + 1)
+                {
+                    pendingShort = false;
+                    if (GetOverlappedResult(shortHandle, ref ovShort, out readShort, false) && readShort > 0)
+                        return TrimBuffer(bufShort, readShort);
+                }
+            }
+            else if (pendingMain)
+            {
+                if (WaitForSingleObject(ovMain.EventHandle, timeoutMs) == WAIT_OBJECT_0)
+                {
+                    pendingMain = false;
+                    if (GetOverlappedResult(mainHandle, ref ovMain, out readMain, false) && readMain > 0)
+                        return TrimBuffer(bufMain, readMain);
+                }
+            }
+            else if (pendingShort)
+            {
+                if (WaitForSingleObject(ovShort.EventHandle, timeoutMs) == WAIT_OBJECT_0)
+                {
+                    pendingShort = false;
+                    if (GetOverlappedResult(shortHandle, ref ovShort, out readShort, false) && readShort > 0)
+                        return TrimBuffer(bufShort, readShort);
+                }
+            }
+            return null;
+        }
+        finally
+        {
+            if (pendingMain)
+            {
+                CancelIo(mainHandle);
+                GetOverlappedResult(mainHandle, ref ovMain, out readMain, true);
+            }
+            if (pendingShort)
+            {
+                CancelIo(shortHandle);
+                GetOverlappedResult(shortHandle, ref ovShort, out readShort, true);
+            }
+            CloseHandle(ovMain.EventHandle);
+            CloseHandle(ovShort.EventHandle);
+        }
+    }
+
+    static byte[] TrimBuffer(byte[] buffer, int length)
+    {
+        if (length <= 0) return null;
+        if (length == buffer.Length) return buffer;
+        byte[] actual = new byte[length];
+        Array.Copy(buffer, actual, length);
+        return actual;
+    }
+
     public static string Ping(string path, int devnumber, int timeoutMs)
     {
         Device dev;
         if (!TryReadDevice(path, out dev)) return "open-info-failed";
 
-        using (SafeFileHandle handle = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero))
+        string shortPath = FindShortSiblingPath(path, dev);
+        SafeFileHandle shortHandle = null;
+        if (shortPath != null)
         {
-            if (handle == null || handle.IsInvalid) return "open-rw-failed";
-            Drain(handle, dev.InputReportByteLength);
+            shortHandle = CreateFile(shortPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+            if (shortHandle != null && !shortHandle.IsInvalid) Drain(shortHandle, 7);
+        }
 
-            byte swid = 0x02;
-            byte mark = (byte)(Environment.TickCount & 0xFF);
-            byte reportId = dev.OutputReportByteLength >= 20 ? (byte)0x11 : (byte)0x10;
-            byte[] payload = new byte[] { reportId, (byte)devnumber, 0x00, (byte)(0x10 | swid), 0x00, 0x00, mark };
-            int outLen = dev.OutputReportByteLength > payload.Length ? dev.OutputReportByteLength : payload.Length;
-            byte[] output = new byte[outLen];
-            Array.Copy(payload, output, payload.Length);
-            if (!WriteWithTimeout(handle, output, 500)) return "write-timeout-or-failed";
-
-            DateTime end = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-            while (DateTime.UtcNow < end)
+        try
+        {
+            using (SafeFileHandle handle = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero))
             {
-                byte[] reply = ReadWithTimeout(handle, dev.InputReportByteLength > 0 ? dev.InputReportByteLength : 32, Math.Min(250, Math.Max(1, (int)(end - DateTime.UtcNow).TotalMilliseconds)));
-                if (reply == null) continue;
+                if (handle == null || handle.IsInvalid) return "open-rw-failed";
+                Drain(handle, dev.InputReportByteLength);
 
-                if (reply.Length >= 7 && (reply[0] == 0x10 || reply[0] == 0x11) && (reply[1] == (byte)devnumber || reply[1] == (byte)(devnumber ^ 0xFF)))
+                byte swid = 0x02;
+                byte mark = (byte)(Environment.TickCount & 0xFF);
+                byte reportId = dev.OutputReportByteLength >= 20 ? (byte)0x11 : (byte)0x10;
+                byte[] payload = new byte[] { reportId, (byte)devnumber, 0x00, (byte)(0x10 | swid), 0x00, 0x00, mark };
+                int outLen = dev.OutputReportByteLength > payload.Length ? dev.OutputReportByteLength : payload.Length;
+                byte[] output = new byte[outLen];
+                Array.Copy(payload, output, payload.Length);
+
+                int inLen = dev.InputReportByteLength > 0 ? dev.InputReportByteLength : 32;
+                DateTime end = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                byte[] toSend = output;
+                while (DateTime.UtcNow < end)
                 {
-                    if (reply[2] == 0x00 && reply[3] == (byte)(0x10 | swid) && reply[6] == mark)
+                    int sliceMs = Math.Min(250, Math.Max(1, (int)(end - DateTime.UtcNow).TotalMilliseconds));
+                    byte[] reply = ExchangeReport(handle, inLen, shortHandle, toSend, sliceMs);
+                    toSend = null;
+                    if (reply != null && reply.Length == 0) return "write-timeout-or-failed";
+                    if (reply == null) continue;
+
+                    if (reply.Length >= 7 && (reply[0] == 0x10 || reply[0] == 0x11) && (reply[1] == (byte)devnumber || reply[1] == (byte)(devnumber ^ 0xFF)))
                     {
-                        return string.Format("online HID++ {0}.{1} reply={2}", reply[4], reply[5], ToHex(reply, 7));
-                    }
-                    if (reply[2] == 0x8F && reply[3] == 0x00 && reply[4] == (byte)(0x10 | swid))
-                    {
-                        if (reply[5] == 0x01) return "online HID++ 1.0 invalid-subid";
-                        if (reply[5] == 0x07 || reply[5] == 0x08) return "offline-or-unreachable error=0x" + reply[5].ToString("X2");
-                        if (reply[5] == 0x05) return "no-such-device error=0x05";
-                        return "error=0x" + reply[5].ToString("X2") + " reply=" + ToHex(reply, 7);
+                        if (reply[2] == 0x00 && reply[3] == (byte)(0x10 | swid) && reply[6] == mark)
+                        {
+                            return string.Format("online HID++ {0}.{1} reply={2}", reply[4], reply[5], ToHex(reply, 7));
+                        }
+                        if (reply[2] == 0x8F && reply[3] == 0x00 && reply[4] == (byte)(0x10 | swid))
+                        {
+                            if (reply[5] == 0x01) return "online HID++ 1.0 invalid-subid";
+                            if (reply[5] == 0x04 || reply[5] == 0x07 || reply[5] == 0x08) return "offline-or-unreachable error=0x" + reply[5].ToString("X2");
+                            if (reply[5] == 0x05 || reply[5] == 0x09) return "no-such-device error=0x" + reply[5].ToString("X2");
+                            return "error=0x" + reply[5].ToString("X2") + " reply=" + ToHex(reply, 7);
+                        }
                     }
                 }
+                return "timeout";
             }
-            return "timeout";
+        }
+        finally
+        {
+            if (shortHandle != null) shortHandle.Dispose();
         }
     }
 
