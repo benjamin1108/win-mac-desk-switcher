@@ -133,6 +133,7 @@ realpath_for_bundle() {
 }
 
 require_file "$ROOT_DIR/tools/launcher-macos.m" "macOS launcher source"
+require_file "$ROOT_DIR/tools/samsung-input.swift" "Samsung network input selector"
 require_file "$ROOT_DIR/tools/samsung-cec.m" "Samsung HDMI-CEC return helper"
 require_file "$ROOT_DIR/docs/MacTV-LICENSE" "MacTV license"
 require_file "$ROOT_DIR/tools/hid-send-macos.c" "macOS hid-send source"
@@ -170,6 +171,7 @@ cp "$M1DDC_REAL" "$RESOURCES_DIR/bin/m1ddc"
 cp "$ROOT_DIR/docs/MacTV-LICENSE" "$RESOURCES_DIR/MacTV-LICENSE"
 cc -fobjc-arc -Wall -Wextra -Werror "$ROOT_DIR/tools/samsung-cec.m" \
   -framework Foundation -framework IOKit -o "$RESOURCES_DIR/bin/samsung-cec"
+swiftc -parse-as-library -O "$ROOT_DIR/tools/samsung-input.swift" -o "$RESOURCES_DIR/bin/samsung-input"
 cp "$ICON_PATH" "$RESOURCES_DIR/AppIcon.icns"
 cp "$ROOT_DIR/scripts/switch-to-windows-now.sh" "$RESOURCES_DIR/scripts/switch-to-windows-now.sh"
 cp "$ROOT_DIR/scripts/switch-logitech-to-windows-macos.sh" "$RESOURCES_DIR/scripts/switch-logitech-to-windows-macos.sh"
@@ -199,13 +201,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>7</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.3.0</string>
+  <string>1.4.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>直接选择三星显示器的 DisplayPort 或 HDMI 2，并确认当前输入源。</string>
+  <key>NSBonjourServices</key>
+  <array><string>_samsungmsf._tcp</string></array>
   <key>NSInputMonitoringUsageDescription</key>
   <string>用于识别蓝牙连接的罗技键鼠并接收切换信道的回复。不会记录键入内容。</string>
 </dict>

@@ -10,7 +10,7 @@ LG_ALT_INPUT_SOURCE="${LG_ALT_INPUT_SOURCE:-0xD0}"
 DDC_BACKEND="${DDC_BACKEND:-auto}"
 DDC_METHOD="${DDC_METHOD:-auto}"
 CHECK_DISPLAY=0
-SAMSUNG_AUTO=0
+INPUT_HELPER="$ROOT_DIR/bin/samsung-input"
 RETURN_HELPER="$ROOT_DIR/bin/samsung-cec"
 MOUSE_BLUETOOTH=0
 KEYBOARD_RECEIVER=0
@@ -33,6 +33,7 @@ Options:
   --backend NAME       auto, m1ddc, betterdisplay, or ddcctl. Default: auto
   --method NAME        auto (detect monitor), lg-alt or standard. Default: auto
   --check-display      Identify the display and check its control path only.
+  --setup-samsung IP   Save a local G80SD identity and check sources, no switching.
   --ddc-command CMD    Custom display switch command.
   --logi-command CMD   Optional Logitech switch command.
   --no-logi            Skip Logitech switch.
@@ -101,6 +102,28 @@ run_shell_command() {
   return "$exit_code"
 }
 
+# Invoke the bundled tool directly. Do not use a login shell for monitor control.
+samsung_input() {
+  local output code
+  if [[ "$DRY_RUN" == 1 ]]; then
+    log "ACTION" "dry run: G80SD local network -> DisplayPort, verify current source before Logitech"
+    return 0
+  fi
+  if [[ ! -x "$INPUT_HELPER" ]]; then
+    log "ERROR" "Missing samsung-input. Build the Mac app first."
+    return 20
+  fi
+  output="$("$INPUT_HELPER" "$@" 2>&1)"
+  code=$?
+  log "OUTPUT" "Samsung $1: $output"
+  return "$code"
+}
+
+restore_mac() {
+  log "WARN" "Requesting HDMI 2 after unsuccessful switch."
+  "$RETURN_HELPER" --restore-mac >>"$LOG_PATH" 2>&1 || log "ERROR" "Select HDMI 2 on the monitor."
+}
+
 prepare_display() {
   if [[ -n "$DDC_COMMAND" ]]; then
     log "INFO" "Using custom display command"
@@ -131,7 +154,7 @@ prepare_display() {
 
   # Inspect just the requested row, including the index. Never infer that
   # display 1 is an LG from the presence of an LG elsewhere in the list.
-  local listing row monitor="" current
+  local listing row monitor=""
   listing="$(m1ddc display list)" || return 1
   for row in "${(@f)listing}"; do
     if [[ "$row" == "[$DISPLAY_INDEX] "* ]]; then
@@ -148,29 +171,22 @@ prepare_display() {
   case "$monitor" in
     "LG ULTRAGEAR"*) DDC_METHOD=lg-alt ;;
     "Odyssey G80SD")
-      if [[ "$DRY_RUN" == "1" ]]; then
-        log "INFO" "dry run: check DDC input before switching. If unavailable, use Samsung Auto Source Switch+ (DP)."
-      elif current="$(m1ddc display "$DISPLAY_INDEX" get input 2>&1)" && [[ "$current" == <1-255> ]]; then
-        log "INFO" "Samsung DDC input=$current. Target DP=$INPUT_SOURCE."
-      else
-        SAMSUNG_AUTO=1
-        log "WARN" "Samsung G80SD DDC unavailable ($current). Windows: DisplayPort. Mac: HDMI. Auto Source Switch+ requires a newly active DP signal."
+      DDC_METHOD=samsung
+      DISPLAY_FIRST=1
+      if [[ "$CHECK_DISPLAY" == 1 ]]; then
+        samsung_input --check || return 20
         if [[ -x "$RETURN_HELPER" ]]; then
           local probe
           if probe="$("$RETURN_HELPER" --check 2>&1)"; then
             log "INFO" "$probe"
           else
-            log "WARN" "HDMI-CEC return unavailable: $probe"
+            log "WARN" "HDMI-CEC backup unavailable: $probe"
           fi
-        fi
-        if [[ "$LOGI_ENABLED" != 1 && "$CHECK_DISPLAY" != 1 ]]; then
-          log "ERROR" "No direct DP switch available. Select DisplayPort with the monitor remote."
-          return 1
         fi
       fi
       ;;
   esac
-  log "INFO" "monitor=$monitor method=$DDC_METHOD samsung_auto=$SAMSUNG_AUTO"
+  log "INFO" "monitor=$monitor method=$DDC_METHOD"
 }
 
 switch_display() {
@@ -178,9 +194,9 @@ switch_display() {
     run_shell_command "display switch" "$DDC_COMMAND"
     return $?
   fi
-  if [[ "$SAMSUNG_AUTO" == 1 ]]; then
-    log "WARN" "DP selection unconfirmed. If Mac remains visible, select DisplayPort on the Samsung remote."
-    return 0
+  if [[ "$DDC_METHOD" == samsung ]]; then
+    samsung_input --dp
+    return $?
   fi
 
   if [[ "$DDC_BACKEND" == "m1ddc" ]]; then
@@ -311,6 +327,11 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN="1"
       shift
       ;;
+    --setup-samsung)
+      [[ $# == 2 && "$DRY_RUN" != 1 ]] || exit 2
+      samsung_input --setup "$2"
+      exit $?
+      ;;
     --check-display)
       CHECK_DISPLAY=1
       shift
@@ -340,10 +361,28 @@ display_ok=0
 logi_ok=0
 
 if [[ "$DISPLAY_FIRST" == "1" ]]; then
+  # Validate the devices before hiding the Mac. The original signed helper
+  # also validates them again immediately before issuing CHANGE_HOST.
+  if [[ "$DDC_METHOD" == samsung && "$LOGI_ENABLED" == 1 && "$DRY_RUN" != 1 && -z "$LOGI_COMMAND" ]]; then
+    logi_check="$ROOT_DIR/scripts/switch-logitech-to-windows-macos.sh"
+    run_shell_command "Logitech preflight" "/bin/zsh ${(q)logi_check} --check" || exit 1
+  fi
   switch_display
   display_ok=$?
+  if [[ "$display_ok" != 0 ]]; then
+    log "ERROR" "Display switch failed. No Logitech changes sent."
+    if [[ "$DDC_METHOD" == samsung ]]; then
+      [[ "$display_ok" == 20 ]] && exit 20
+      restore_mac
+      exit 21
+    fi
+    exit 1
+  fi
   switch_logitech
   logi_ok=$?
+  if [[ "$logi_ok" != 0 && "$DDC_METHOD" == samsung ]]; then
+    restore_mac
+  fi
 else
   switch_logitech
   logi_ok=$?
@@ -356,14 +395,10 @@ else
 fi
 
 if [[ "$display_ok" -eq 0 && "$logi_ok" -eq 0 ]]; then
-  if [[ "$SAMSUNG_AUTO" == 1 ]]; then
-    log "INFO" "Logitech commands completed. Waiting for a new Windows DP signal; display selection unverified."
-    if [[ "$MOUSE_BLUETOOTH" == 1 && "$KEYBOARD_RECEIVER" == 1 && "$LOGI_TARGET_CHANNEL" == 1 && -x "$RETURN_HELPER" ]]; then
-      "$RETURN_HELPER" --watch-return </dev/null >>"$LOG_PATH" 2>&1 &!
-    fi
-    # Signal the native launcher to show a brief, non-blocking DP hint.
-    [[ "${DESK_SWITCHER_GUI:-0}" == 1 ]] && exit 10
-    exit 0
+  if [[ "$DDC_METHOD" == samsung && "$DRY_RUN" != 1 && "$MOUSE_BLUETOOTH" == 1 &&
+        "$KEYBOARD_RECEIVER" == 1 && "$LOGI_TARGET_CHANNEL" == 1 && -x "$RETURN_HELPER" ]]; then
+    log "INFO" "Watching for both devices to return to Mac."
+    "$RETURN_HELPER" --watch-return </dev/null >>"$LOG_PATH" 2>&1 &!
   fi
   log "ACTION" "manual switch to Windows finished"
   exit 0

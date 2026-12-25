@@ -2,13 +2,30 @@
 
 这个项目用来在 Windows 和 Mac 之间自动切换鼠标、键盘和显示器。
 
-## 三星 Odyssey G80SD（Mac 版 1.3.0）
+## 三星 Odyssey G80SD（Mac 版 1.4.0）
 
-Windows 使用 DisplayPort，Mac mini 使用 HDMI 2。键鼠切到 Windows 都用 1 号信道。回 Mac 时，Alto Keys K98M 用 2 号，蓝牙 MX Master 4 用 3 号。Windows 接收器沿用原来记录的键盘槽位 3、鼠标槽位 5，需在 Windows 机器上确认。
+Windows 接 DisplayPort，Mac mini 接 HDMI 2。两台电脑的键鼠信道保持原配置。打开「切到Windows」即可从 Mac 切去 Windows，Windows 端无需运行显示器切换程序。无需 BetterDisplay、SmartThings 或自动切换信号源+。
 
-1. 在三星的「设置 → 所有设置 → 连接 → 外部设备管理器」中打开「自动切换信号源+」和 Anynet+（HDMI-CEC）。[G80SD 手册第 114 页](https://www.manualowl.com/m/Samsung/G80SD/Manual/735662?page=114)说明了新信号激活时的自动选源功能。
-2. 打开 Mac 的「切到Windows」，待键鼠转到 Windows 后移动鼠标。Mac 会先检查 DDC。当前 G80SD 在 HDMI 上无法收发 DDC/CI，无法直接指定 DP，需由显示器检测到 Windows 新激活的 DP 信号。如果 DP 一直有信号或自动选源没有响应，用遥控器选择 DisplayPort。应用会短暂显示提示。
-3. Windows 使用下方三星命令或专用压缩包里的「切到Mac.bat」。Mac 应用每次成功发出键鼠切换指令后，最多等 12 小时，检测蓝牙鼠标重新连接并核对 Bolt 键盘，随后通过 HDMI-CEC 请求切回 Mac 并退出。仅在这台三星的自动选源模式下等待回连，无网络、无开机任务，不读取按键。如果 Mac 休眠、应用重启或 HDMI 切换未生效，用遥控器选择 HDMI 2。
+### 首次使用
+
+1. 让 Mac 和显示器接入同一局域网。若 macOS 询问是否允许访问本地网络，请允许。Anynet+（HDMI-CEC）用于回到 Mac 时的备用通道。
+2. 已配置过这台三星的 Mac 可以直接使用。全新安装时，从显示器「设置 → 所有设置 → 连接 → 网络 → 网络状态 → IP 设置」查看地址。执行以下命令，将示例地址换成自己的显示器地址。初始化和检查均不切换输入源或键鼠。
+
+```zsh
+/Applications/切到Windows.app/Contents/MacOS/launcher --setup-samsung 192.168.1.100
+/Applications/切到Windows.app/Contents/MacOS/launcher --check
+```
+
+显示器标识、地址缓存和证书指纹保存在 `~/Library/Application Support/win-mac-desk-switcher/Samsung/`。应用使用固定的显示器身份，地址改变后通过 Bonjour 查找同一台设备。证书不匹配时停止。地址、授权信息和证书指纹均不写入安装包或仓库。
+
+### 操作顺序
+
+- **切到 Windows**。先检查键鼠，再通过本地加密连接读取显示器的输入源，向 Tizen 发出一次 `launch.extsource`。等 `get.extsources` 确认 DisplayPort 为当前输入后，才将键盘和鼠标切到 1 号信道。首次读取已在目标输入时跳过选源命令。仅切画面可以执行 `launcher --no-logi`，该命令会真实切屏。
+- **失败处理**。联系不上显示器、找不到 DP 或未能核实当前输入时，不发键鼠切换指令。如果已请求切屏但确认超时，或切屏后键鼠切换报错，应用会请求恢复 HDMI 2。如果某个外设已切走，请用该设备的 Easy-Switch 键返回。选中 DP 不保证 Windows 正在输出画面。
+- **回到 Mac**。在 Windows 上用「切到Mac.bat」或手动将 Bolt 键盘切回 2 号信道、蓝牙 MX Master 4 切回 3 号信道。Mac 上的一次性进程最多等待 12 小时，检测到鼠标回连且核实键盘在 2 号信道后，直接选择 HDMI 2。局域网回切未确认时再请求 HDMI-CEC 回切。该进程不读取按键，重启后失效。
+- **实测范围**。这台 G80SD 上已实测单条命令切到 DP 和单条命令切回 HDMI 2，两个方向均独立回读成功，未操作键鼠。完整流程用替身测试，实机联动尚未验收。协议参考 [SamsungTV Smart 的 MobileBFF 实现](https://github.com/TheFab21/ha-samsungtv-smart/blob/84b924c8d7889756a03d94c7c58dfdc08d6e7832/custom_components/samsungtv_smart/api/mobilebff.py)。
+
+### Windows 键鼠工具及旧版兼容
 
 在仓库根目录运行 `python3 scripts/build-samsung-windows.py` 可生成 `dist/三星G80SD-Windows.zip`。解压后先运行「检查键鼠.bat」。
 
@@ -19,7 +36,7 @@ Windows PowerShell 的第一条命令只读检查，第二条切回 Mac。可选
 .\scripts\switch-to-mac-now.ps1 -SamsungG80SD
 ```
 
-Mac 默认按显示器型号选择指令。G80SD 只在标准 DDC 能读取当前输入时才直接写入 DP 值 15。LG ULTRAGEAR+ 保留 `input-alt 208`。原 Windows 通用入口使用旧 LG 参数，三星请用专用入口。本机已确认 G80SD 的 HDMI 地址和 CEC 通信。用户反馈切换可用，日志记录了键鼠切向 Windows 和回连后请求 HDMI 2 的过程。显示器没有返回选源确认。
+LG ULTRAGEAR+ 保留 `input-alt 208`。三星的网络选源工具随 App 打包，构建需要支持 Swift 并发的 Xcode 命令行工具。脚本单独从源码运行时不会自动使用 App 内的工具。
 
 重新构建时，若希望继续使用已获输入监控授权的原版键鼠程序，可用 `./scripts/build-macos-app.sh --logitech-app /Applications/切到Windows.app` 指向原版 1.2.0，或指向新版内的 `Contents/Helpers/Logitech.app`。输出目录应与原版分开。新版通过原版的检查和切换入口操作键鼠，原版内置的 LG 切屏命令会被跳过。HDMI-CEC 使用系统非公开接口，参考 [MacTV](https://github.com/pengchujin/MacTV) 的传输实现，附 [MIT 许可](docs/MacTV-LICENSE)。
 
@@ -304,6 +321,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\switch-to-mac-
 
 ```zsh
 python3 tests/test_macos_switch.py
+swiftc -parse-as-library -DTESTING tools/samsung-input.swift tests/samsung-input-tests.swift -o /tmp/samsung-input-tests
+/tmp/samsung-input-tests
+cc -fobjc-arc tests/samsung-cec-tests.m -framework Foundation -framework IOKit -o /tmp/samsung-cec-tests
+/tmp/samsung-cec-tests
 cc tests/hid-send-macos-tests.c -Wall -Wextra -Werror -fsanitize=address -g \
   -framework IOKit -framework CoreFoundation -o /tmp/hid-send-macos-tests
 ASAN_OPTIONS=detect_stack_use_after_return=1 /tmp/hid-send-macos-tests

@@ -17,53 +17,23 @@ static int run(NSURL *root, NSString *tool, NSArray<NSString *> *args) {
     return task.terminationStatus;
 }
 
-// An automatic DP switch depends on the Samsung seeing a new signal.
-// Don't put a modal prompt on a Mac that no longer has the keyboard.
-static void showDPHint(void) {
-    [NSApplication sharedApplication];
-    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 418, 90)
-        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-        backing:NSBackingStoreBuffered defer:NO];
-    panel.level = NSFloatingWindowLevel;
-    panel.ignoresMouseEvents = YES;
-    panel.opaque = NO;
-    panel.backgroundColor = NSColor.clearColor;
-    NSVisualEffectView *view = [[NSVisualEffectView alloc] initWithFrame:panel.contentView.bounds];
-    view.material = NSVisualEffectMaterialHUDWindow;
-    view.state = NSVisualEffectStateActive;
-    view.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
-    view.wantsLayer = YES;
-    view.layer.cornerRadius = 16;
-    view.layer.masksToBounds = YES;
-    panel.contentView = view;
-    NSTextField *title = [NSTextField labelWithString:@"三星 G80SD  ·  Windows 在 DisplayPort"];
-    title.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
-    title.frame = NSMakeRect(0, 48, 418, 22);
-    NSTextField *tip = [NSTextField labelWithString:@"若画面仍在 Mac，请用遥控器选择 DisplayPort。"];
-    tip.font = [NSFont systemFontOfSize:13];
-    tip.frame = NSMakeRect(0, 20, 418, 20);
-    for (NSTextField *label in @[title, tip]) {
-        label.alignment = NSTextAlignmentCenter;
-        label.textColor = NSColor.whiteColor;
-        [view addSubview:label];
-    }
-    [panel center];
-    [panel orderFrontRegardless];
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3.0]];
-    [panel orderOut:nil];
-}
-
 static BOOL hasLogitechApp(void) {
     return [NSFileManager.defaultManager fileExistsAtPath:
             [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/Helpers/Logitech.app"]];
 }
 
-static void reportFailure(void) {
+static void reportFailure(int result) {
     [NSApplication sharedApplication];
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"切到 Windows 失败";
     alert.informativeText = @"请唤醒键盘和鼠标，确认两者都已连接到 Mac，再检查显示器连接。";
-    if (!hasLogitechApp() && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
+    if (result == 20 || result == 21) {
+        alert.messageText = @"显示器未确认切到 DisplayPort，键鼠留在 Mac";
+        alert.informativeText = result == 20
+            ? @"请检查三星显示器与 Mac 是否在同一局域网、DisplayPort 是否已连接，并允许本应用访问本地网络。"
+            : @"已请求恢复 HDMI 2。若画面没有回来，请用三星遥控器选择 HDMI 2。";
+    }
+    if (result != 20 && result != 21 && !hasLogitechApp() && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
         alert.informativeText = @"若使用蓝牙键鼠，请在「隐私与安全性 → 输入监控」中允许「切到Windows」，然后重新打开应用。使用 Bolt 时，请确认键盘和鼠标均已唤醒。";
         [alert addButtonWithTitle:@"打开输入监控"];
         [alert addButtonWithTitle:@"取消"];
@@ -111,11 +81,9 @@ int main(int argc, const char **argv) {
         if ([args containsObject:@"--request-input-monitoring"]) {
             return IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) ? 0 : 1;
         }
-        if (!args.count) setenv("DESK_SWITCHER_GUI", "1", 1);
         int result = run(root, @"scripts/switch-to-windows-now.sh", args);
-        if (result == 10 && !args.count) { showDPHint(); return 0; }
-        if (result && ![args containsObject:@"--dry-run"] &&
-            !(getenv("DRY_RUN") && !strcmp(getenv("DRY_RUN"), "1"))) reportFailure();
+        if (result && !args.count &&
+            !(getenv("DRY_RUN") && !strcmp(getenv("DRY_RUN"), "1"))) reportFailure(result);
         return result;
     }
 }

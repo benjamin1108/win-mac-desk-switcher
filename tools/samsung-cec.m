@@ -1,4 +1,4 @@
-// One-shot return to the Mac after the Bluetooth mouse reconnects.
+// One-shot return via Samsung local source control, with HDMI-CEC as a backup.
 // The DPCD CEC transport follows VESA CEC tunneling and MacTV (MIT, see
 // docs/MacTV-LICENSE). Never change the logical address mask owned by macOS.
 #import <Foundation/Foundation.h>
@@ -151,11 +151,32 @@ static BOOL keyboardBack(NSString *executable) {
                        @"--expect-name", @"Alto Keys K98M", @"--timeout-ms", @"900"];
     NSPipe *pipe = [NSPipe pipe];
     task.standardOutput = pipe;
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
     if (![task launchAndReturnError:nil]) return NO;
     NSData *result = [pipe.fileHandleForReading readDataToEndOfFile];
     [task waitUntilExit];
     NSString *info = [[NSString alloc] initWithData:result encoding:NSUTF8StringEncoding];
     return !task.terminationStatus && [info containsString:@"physicalChannel=2"];
+}
+
+static int returnToMac(NSString *executable) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:[executable.stringByDeletingLastPathComponent
+                                                   stringByAppendingPathComponent:@"samsung-input"]];
+    task.arguments = @[@"--mac"];
+    if ([task launchAndReturnError:nil]) {
+        [task waitUntilExit];
+        if (!task.terminationStatus) return 0;
+    }
+    puts("Local return unconfirmed. Trying the Mac HDMI-CEC route.");
+    if (!connectDisplay()) { puts("No matching G80SD HDMI connection on return."); return 1; }
+    uint8_t on[] = {source << 4, 0x04};
+    uint8_t active[] = {(source << 4) | 15, 0x82, hdmi, 0};
+    if (!transmit(on, sizeof(on)) || !transmit(active, sizeof(active))) {
+        puts("CEC return transmission failed."); return 1;
+    }
+    printf("CEC requested Mac HDMI %d. Screen selection unverified.\n", hdmi >> 4);
+    return 0;
 }
 
 int main(int argc, const char **argv) {
@@ -168,21 +189,20 @@ int main(int argc, const char **argv) {
                    hdmi >> 4, source, mousePresent() ? "connected" : "absent");
             return 0;
         }
+        if (!strcmp(argv[1], "--restore-mac")) return returnToMac(exe);
         if (strcmp(argv[1], "--watch-return")) return 2;
         int lock = open(exe.fileSystemRepresentation, O_RDONLY);
         if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) return 1;
         if (!waitForReturn()) { puts("CEC return cancelled or expired."); return 0; }
-        for (int i = 0; i < 4; i++) {
-            sleep(1);
-            if (keyboardBack(exe) && mousePresent()) {
-                if (!connectDisplay()) { puts("No matching G80SD HDMI connection on return."); return 1; }
-                uint8_t on[] = {source << 4, 0x04};
-                uint8_t active[] = {(source << 4) | 15, 0x82, hdmi, 0};
-                if (!transmit(on, sizeof(on)) || !transmit(active, sizeof(active))) {
-                    puts("CEC return transmission failed."); return 1;
-                }
-                printf("CEC requested Mac HDMI %d. Screen selection unverified.\n", hdmi >> 4);
-                return 0;
+        // The Bluetooth mouse can arrive well before the Bolt keyboard.
+        // Leave the screen alone until both are really on this Mac.
+        fprintf(stdout, "Mouse reconnected; waiting up to 60 s for Bolt keyboard on channel 2.\n");
+        fflush(stdout);
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 60;
+        for (int i = 0; CFAbsoluteTimeGetCurrent() < deadline; ++i) {
+            sleep(i < 4 ? 1 : 3);
+            if (mousePresent() && keyboardBack(exe) && mousePresent()) {
+                return returnToMac(exe);
             }
         }
         puts("Skipped CEC return. Could not verify both Logitech devices.");

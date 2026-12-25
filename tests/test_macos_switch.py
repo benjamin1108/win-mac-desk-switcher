@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +60,7 @@ fi
                     'MOUSE_VIDPID', 'KEYBOARD_VIDPID', 'LOGI_COMMAND',
                     'FAIL_INFO', 'FAIL_SWITCH', 'BT_DEVICE', 'FAIL_BT_SWITCH',
                     'DDC_METHOD', 'DDC_BACKEND', 'DISPLAY_INDEX', 'DISPLAY_FIRST',
-                    'INPUT_SOURCE', 'LOGI_ENABLED', 'DESK_SWITCHER_GUI']:
+                    'INPUT_SOURCE', 'LOGI_ENABLED', 'DESK_SWITCHER_GUI', 'NETWORK_RESULT']:
             self.env.pop(key, None)
 
     def tearDown(self):
@@ -94,11 +95,20 @@ fi
         self.env.pop('DDC_COMMAND')
         self.env['MONITORS'] = '[1] Odyssey G80SD (abc)\n[2] LG ULTRAGEAR+ (def)'
 
+        (self.root / 'bin').mkdir()
+        for name in ('samsung-input', 'samsung-cec'):
+            tool = self.root / 'bin' / name
+            tool.write_text("""#!/bin/zsh
+print -r -- "${0:t} $*" >> "$CALLS"
+[[ "$1" != "--dp" ]] || exit "${NETWORK_RESULT:-0}"
+""")
+            tool.chmod(0o755)
+
     def test_samsung_dry_run(self):
         self.samsung()
         r = self.run_script('--dry-run', outer=True)
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
-        self.assertIn('Auto Source Switch+', r.stdout)
+        self.assertIn('verify current source before Logitech', r.stdout)
         self.assertNotIn('input-alt', r.stdout)
         self.assertEqual(self.recorded(), [])
 
@@ -106,30 +116,71 @@ fi
         self.samsung()
         r = self.run_script('--check-display', outer=True)
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
-        self.assertEqual(self.recorded(), ['display 1 get input'])
+        self.assertEqual(self.recorded(), ['samsung-input --check', 'samsung-cec --check'])
 
-    def test_samsung_no_ddc_uses_hid_without_lg_write(self):
+    def test_samsung_mixed_preflight_screen_then_hid_then_watch(self):
         self.samsung()
-        self.env.update(FAIL_INFO='3', BT_DEVICE='046D:B042', DESK_SWITCHER_GUI='1')
+        self.env.update(FAIL_INFO='3', BT_DEVICE='046D:B042')
         r = self.run_script(outer=True)
-        self.assertEqual(r.returncode, 10, r.stdout+r.stderr)
-        self.assertIn('DP selection unconfirmed', r.stdout)
-        self.assertEqual(self.recorded()[0], 'display 1 get input')
-        self.assertEqual([json.loads(s)[0] for s in self.recorded()[1:]],
-                         ['--receiver-info', '--receiver-info', '--bluetooth-info',
-                          '--receiver-change-host', '--bluetooth-change-host'])
+        self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
+        for _ in range(50):
+            if 'samsung-cec --watch-return' in self.recorded():
+                break
+            time.sleep(.02)
+        calls = self.recorded()
+        self.assertEqual(calls[3], 'samsung-input --dp')
+        self.assertEqual(calls[-1], 'samsung-cec --watch-return')
+        self.assertEqual([json.loads(s)[0] for s in calls[:3] + calls[4:-1]],
+                         ['--receiver-info', '--receiver-info', '--bluetooth-info'] * 2 +
+                         ['--receiver-change-host', '--bluetooth-change-host'])
 
-    def test_samsung_if_standard_ddc_works(self):
+    def test_samsung_no_logi_only_switches_screen(self):
         self.samsung()
-        self.env['DDC_CURRENT'] = '18'
         r = self.run_script('--no-logi', outer=True)
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
-        self.assertEqual(self.recorded(), ['display 1 get input', 'display 1 set input 15'])
+        self.assertEqual(self.recorded(), ['samsung-input --dp'])
 
-    def test_samsung_no_display_only_false_success(self):
+    def test_samsung_unreachable_leaves_both_on_mac(self):
         self.samsung()
-        self.assertNotEqual(self.run_script('--no-logi', outer=True).returncode, 0)
-        self.assertEqual(self.recorded(), ['display 1 get input'])
+        self.env['NETWORK_RESULT'] = '20'
+        r = self.run_script(outer=True)
+        self.assertEqual(r.returncode, 20, r.stdout+r.stderr)
+        self.assertEqual(len(self.recorded()), 3)
+        self.assertEqual(self.recorded()[-1], 'samsung-input --dp')
+        self.assertNotIn('change-host', str(self.recorded()))
+
+    def test_samsung_unconfirmed_rolls_back_without_hid(self):
+        self.samsung()
+        self.env['NETWORK_RESULT'] = '21'
+        r = self.run_script(outer=True)
+        self.assertEqual(r.returncode, 21, r.stdout+r.stderr)
+        self.assertNotIn('change-host', str(self.recorded()))
+        self.assertEqual(self.recorded()[2:], ['samsung-input --dp', 'samsung-cec --restore-mac'])
+
+    def test_samsung_hid_preflight_failure_keeps_screen(self):
+        self.samsung()
+        self.env['FAIL_INFO'] = '2'
+        self.assertNotEqual(self.run_script(outer=True).returncode, 0)
+        self.assertNotIn('samsung-input --dp', self.recorded())
+        self.assertNotIn('change-host', str(self.recorded()))
+
+    def test_samsung_explicit_standard_ddc(self):
+        self.samsung()
+        r = self.run_script('--no-logi', '--method', 'standard', outer=True)
+        self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
+        self.assertEqual(self.recorded(), ['display 1 set input 15'])
+
+    def test_samsung_missing_helper_is_failure(self):
+        self.samsung()
+        (self.root / 'bin' / 'samsung-input').unlink()
+        self.assertEqual(self.run_script('--no-logi', outer=True).returncode, 20)
+        self.assertEqual(self.recorded(), [])
+
+    def test_setup_only_records_ip(self):
+        self.samsung()
+        r = self.run_script('--setup-samsung', '192.168.3.8', outer=True)
+        self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
+        self.assertEqual(self.recorded(), ['samsung-input --setup 192.168.3.8'])
 
     def test_lg_second_display(self):
         self.samsung()
@@ -143,11 +194,13 @@ fi
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.recorded(), [])
 
-    def test_samsung_hid_failure_does_not_switch_screen(self):
+    def test_samsung_hid_failure_restores_screen(self):
         self.samsung()
         self.env.update(FAIL_SWITCH='2', DDC_CURRENT='18')
         self.assertNotEqual(self.run_script(outer=True).returncode, 0)
-        self.assertFalse(any('set input' in s for s in self.recorded()))
+        self.assertIn('samsung-input --dp', self.recorded())
+        self.assertEqual(self.recorded()[-1], 'samsung-cec --restore-mac')
+        self.assertNotIn('samsung-cec --watch-return', self.recorded())
 
     def test_success_checks_both_then_switches_then_display(self):
         result = self.run_script(outer=True)
