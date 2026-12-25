@@ -13,7 +13,7 @@ static void *queued_context;
 static unsigned char pending[20];
 static int scenario, writes, changes;
 
-enum { NORMAL, UNSUPPORTED, WRITE_ERROR, HIDPP1_ERROR, HIDPP2_ERROR, TIMEOUT };
+enum { NORMAL, UNSUPPORTED, WRITE_ERROR, HIDPP1_ERROR, HIDPP2_ERROR, TIMEOUT, BT_MOTION };
 
 static void fake_register(IOHIDDeviceRef d, uint8_t *b, CFIndex n,
                           IOHIDReportCallback cb, void *ctx) {
@@ -42,6 +42,10 @@ static IOReturn fake_send(IOHIDDeviceRef d, IOHIDReportType t, CFIndex id,
         pending[6] = 3; pending[7] = 1;
     } else if (out[2] == 14) {
         changes++;
+        if (scenario == BT_MOTION) {
+            assert(n == 20 && out[0] == 0x11 && out[1] == 0);
+            assert(out[3] == 0x12 && out[4] == 0);
+        }
         if (scenario == WRITE_ERROR) return kIOReturnError;
         if (scenario == HIDPP1_ERROR || scenario == HIDPP2_ERROR) {
             pending[2] = scenario == HIDPP1_ERROR ? 0x8f : 0xff;
@@ -52,6 +56,17 @@ static IOReturn fake_send(IOHIDDeviceRef d, IOHIDReportType t, CFIndex id,
 }
 static SInt32 fake_run(CFStringRef m, CFTimeInterval seconds, Boolean once) {
     (void)m; (void)seconds; (void)once;
+    if (scenario == BT_MOTION) {
+        uint8_t motion[8] = {0x02};
+        uint8_t notification[20] = {0x11, 0xff, 0x12, 0};
+        callback(callback_context, kIOReturnSuccess, NULL, kIOHIDReportTypeInput,
+                 0x11, notification, sizeof(notification));
+        callback(callback_context, kIOReturnSuccess, NULL, kIOHIDReportTypeInput,
+                 0x11, pending, sizeof(pending));
+        callback(callback_context, kIOReturnSuccess, NULL, kIOHIDReportTypeInput,
+                 0x02, motion, sizeof(motion));
+        return kCFRunLoopRunHandledSource;
+    }
     if (callback && !(scenario == TIMEOUT && pending[2] == 14))
         callback(callback_context, kIOReturnSuccess, NULL, kIOHIDReportTypeInput,
                  pending[0], pending, sizeof(pending));
@@ -70,6 +85,11 @@ static SInt32 fake_run(CFStringRef m, CFTimeInterval seconds, Boolean once) {
 static void reset(int mode) { scenario = mode; writes = changes = 0; }
 
 int main(void) {
+    reset(BT_MOTION);
+    assert(receiver_info(NULL, 0, 5, "MX Master 4") == 0);
+    assert(changes == 0);
+    assert(receiver_change_host(NULL, 0, 0, 5) == 0);
+    assert(changes == 1);
     reset(NORMAL);
     assert(receiver_info(NULL, 3, 5, "MX Master 4") == 0);
     assert(changes == 0);
@@ -97,6 +117,6 @@ int main(void) {
     unsigned int value;
     assert(!parse_int("-1", &value));
     assert(!parse_int("4294967296", &value));
-    puts("PASS: names, read-only info, unsupported feature, write/errors, timeout, cleanup, numeric bounds");
+    puts("PASS: Bluetooth motion, names, read-only info, unsupported feature, write/errors, timeout, cleanup, numeric bounds");
     return 0;
 }

@@ -3,6 +3,31 @@
 set -u
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# Optional signed 1.2.0 component. Only use its documented check or switch
+# action, and leave all display policy to the enclosing application.
+OLD_APP="$ROOT_DIR/../Helpers/Logitech.app"
+if [[ -d "$OLD_APP" && "${DRY_RUN:-0}" != 1 && ( "${1:-}" == "--check" || "${1:-}" == "--target-channel" ) && $# -le 2 ]]; then
+  if [[ "$1" == "--check" && $# == 1 ]]; then
+    args=(--check)
+    expect='mouse transport='
+  elif [[ "$1" == "--target-channel" && "${2:-}" == [1-3] ]]; then
+    args=(--logi-channel "$2" --ddc-command /usr/bin/true)
+    expect='manual switch to Windows finished'
+  else
+    exit 2
+  fi
+  check_dir="$(mktemp -d "${TMPDIR:-/tmp}/logitech-switch.XXXXXXXX")" || exit 1
+  trap 'rm -f "$check_dir/out" "$check_dir/err"; rmdir "$check_dir"' EXIT
+  /usr/bin/open -n -W -g --stdout "$check_dir/out" --stderr "$check_dir/err" "$OLD_APP" --args "${args[@]}" || exit 1
+  sed -e 's/^.*\[OUTPUT\] Logitech switch: //' "$check_dir/out"
+  cat "$check_dir/err" >&2
+  if [[ "$1" == "--check" ]]; then
+    grep -q '^keyboard transport=' "$check_dir/out" && grep -q "^$expect" "$check_dir/out"
+  else
+    grep -q " $expect\$" "$check_dir/out"
+  fi
+  exit $?
+fi
 if [[ -z "${HID_SEND:-}" ]]; then
   if [[ -x "$ROOT_DIR/bin/hid-send-macos" ]]; then
     HID_SEND="$ROOT_DIR/bin/hid-send-macos"
@@ -14,7 +39,7 @@ TARGET_CHANNEL="${TARGET_CHANNEL:-1}"
 DRY_RUN="${DRY_RUN:-0}"
 PROBE_RECEIVER="${PROBE_RECEIVER:-0}"
 CHECK_ONLY=0
-LOGI_TRANSPORT="${LOGI_TRANSPORT:-receiver}"
+LOGI_TRANSPORT="${LOGI_TRANSPORT:-auto}"
 RECEIVER_VIDPID="${RECEIVER_VIDPID:-046D:C548}"
 RECEIVER_PRODUCT="${RECEIVER_PRODUCT:-USB Receiver}"
 RECEIVER_USAGE="${RECEIVER_USAGE:-0x0001}"
@@ -22,12 +47,9 @@ KEYBOARD_SLOT="${KEYBOARD_SLOT:-2}"
 MOUSE_SLOT="${MOUSE_SLOT:-3}"
 HIDPP_TIMEOUT_MS="${HIDPP_TIMEOUT_MS:-1500}"
 KEYBOARD_VIDPID="${KEYBOARD_VIDPID:-046D:B38E}"
-MOUSE_VIDPID="${MOUSE_VIDPID:-}"
+MOUSE_VIDPID="${MOUSE_VIDPID:-046D:B042}"
 KEYBOARD_PRODUCT="${KEYBOARD_PRODUCT:-Alto Keys K98M}"
 MOUSE_PRODUCT="${MOUSE_PRODUCT:-MX Master 4}"
-KEYBOARD_FEATURE_INDEX="${KEYBOARD_FEATURE_INDEX:-0x0A}"
-MOUSE_FEATURE_INDEX="${MOUSE_FEATURE_INDEX:-}"
-CHANGE_HOST_FUNCTION="${CHANGE_HOST_FUNCTION:-0x12}"
 INTER_DEVICE_DELAY="${INTER_DEVICE_DELAY:-3}"
 
 usage() {
@@ -36,14 +58,14 @@ Usage: scripts/switch-logitech-to-windows-macos.sh [options]
 
 Options:
   --target-channel N       Physical Easy-Switch channel. Default: 1.
-  --transport MODE         auto, receiver, or bluetooth. Default: receiver.
+  --transport MODE         auto, receiver, or bluetooth. Default: auto (per device).
   --keyboard-slot N        Logitech receiver HID++ slot for keyboard. Default: 2.
   --mouse-slot N           Logitech receiver HID++ slot for mouse. Default: 3.
-  --hidpp-timeout-ms N     Receiver HID++ reply timeout. Default: 1500.
+  --hidpp-timeout-ms N     HID++ reply timeout. Default: 1500.
   --probe-receiver         Read online receiver devices, names and host information.
   --check                  Verify both configured devices without switching.
   --inter-delay SECONDS    Seconds to wait between keyboard and mouse switch
-                           so a sleeping Windows host has time to wake via BT
+                           so a sleeping Windows host has time to wake via
                            HID before the mouse probes the new channel.
                            Default: 3. Set 0 to disable.
   --dry-run                Print commands without sending HID reports.
@@ -53,12 +75,10 @@ Options:
 Environment overrides:
   LOGI_TRANSPORT, RECEIVER_VIDPID, RECEIVER_PRODUCT, RECEIVER_USAGE, KEYBOARD_SLOT,
   MOUSE_SLOT, HIDPP_TIMEOUT_MS, KEYBOARD_VIDPID, MOUSE_VIDPID,
-  KEYBOARD_PRODUCT, MOUSE_PRODUCT,
-  KEYBOARD_FEATURE_INDEX, MOUSE_FEATURE_INDEX, CHANGE_HOST_FUNCTION,
-  INTER_DEVICE_DELAY, HID_SEND
+  KEYBOARD_PRODUCT, MOUSE_PRODUCT, INTER_DEVICE_DELAY, HID_SEND
 
-Bluetooth requires explicitly verified MOUSE_VIDPID and MOUSE_FEATURE_INDEX.
-The previous MX Master 3S Bluetooth defaults are no longer used.
+Auto checks Bolt first, then direct Bluetooth for each missing device.
+Both device names and HID++ features are verified before switching.
 EOF
 }
 
@@ -66,82 +86,55 @@ log() {
   printf '%s\n' "$*"
 }
 
-channel_to_host_index_hex() {
-  local channel="$1"
-  local host_index=$(( channel - 1 ))
-  if (( host_index < 0 || host_index > 2 )); then
-    log "Target channel must be 1, 2, or 3." >&2
-    return 1
+# Keep the validated route for each device. Never try an alternate route
+# after sending a host change, even if the device disconnects immediately.
+typeset -A routes
+
+device_command() {
+  local action="$1" transport="$2" label="$3"
+  local slot="$KEYBOARD_SLOT" product="$KEYBOARD_PRODUCT" vidpid="$KEYBOARD_VIDPID"
+  if [[ "$label" == "mouse" ]]; then
+    slot="$MOUSE_SLOT"
+    product="$MOUSE_PRODUCT"
+    vidpid="$MOUSE_VIDPID"
   fi
-  printf '0x%02X' "$host_index"
-}
 
-channel_to_host_index_decimal() {
-  local channel="$1"
-  local host_index=$(( channel - 1 ))
-  if (( host_index < 0 || host_index > 2 )); then
-    log "Target channel must be 1, 2, or 3." >&2
-    return 1
+  local -a cmd=("$HID_SEND" "--$transport-$action")
+  if [[ "$transport" == "receiver" ]]; then
+    cmd+=(--vidpid "$RECEIVER_VIDPID" --usage-page 0xff00 --usage "$RECEIVER_USAGE"
+          --product "$RECEIVER_PRODUCT" --device "$slot")
+  else
+    cmd+=(--vidpid "$vidpid")
   fi
-  printf '%d' "$host_index"
-}
-
-make_payload() {
-  local feature_index="$1"
-  local host_index="$2"
-  printf '0x11,0x00,%s,%s,%s,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00' "$feature_index" "$CHANGE_HOST_FUNCTION" "$host_index"
-}
-
-send_device() {
-  local label="$1"
-  local vidpid="$2"
-  local product="$3"
-  local payload="$4"
-
-  local command=(
-    "$HID_SEND"
-    --vidpid "$vidpid"
-    --usage-page 0xff43
-    --usage 0x0202
-    --product "$product"
-    --send "$payload"
-  )
-
+  cmd+=(--expect-name "$product" --timeout-ms "$HIDPP_TIMEOUT_MS")
+  if [[ "$action" == "change-host" ]]; then
+    cmd+=(--target-host-index "$(( TARGET_CHANNEL - 1 ))")
+    log "Switching $label via $transport to channel $TARGET_CHANNEL"
+  fi
   if [[ "$DRY_RUN" == "1" ]]; then
-    log "dry run: ${(q)command[@]}"
+    log "dry run: ${(q)cmd[@]}"
     return 0
   fi
-
-  log "Switching $label ($product) to channel $TARGET_CHANNEL"
-  "${command[@]}"
+  "${cmd[@]}"
 }
 
-send_receiver_slot() {
-  local label="$1"
-  local slot="$2"
-  local target_host_index="$3"
-  local expected_name="$4"
-
-  local command=(
-    "$HID_SEND"
-    --receiver-change-host
-    --vidpid "$RECEIVER_VIDPID"
-    --usage-page 0xff00
-    --usage "$RECEIVER_USAGE"
-    --product "$RECEIVER_PRODUCT"
-    --device "$slot"
-    --expect-name "$expected_name"
-    --target-host-index "$target_host_index"
-    --timeout-ms "$HIDPP_TIMEOUT_MS"
-  )
-
-  if [[ "$DRY_RUN" == "1" ]]; then
-    log "dry run: ${(q)command[@]}"
-    return 0
+select_transport() {
+  local label="$1" transport details
+  local -a candidates=("$LOGI_TRANSPORT") failures=()
+  if [[ "$LOGI_TRANSPORT" == "auto" ]]; then
+    candidates=(receiver bluetooth)
   fi
-
-  log "Switching $label receiver slot $slot to channel $TARGET_CHANNEL"
-  "${command[@]}"
+  for transport in "${candidates[@]}"; do
+    if details="$(device_command info "$transport" "$label" 2>&1)"; then
+      routes[$label]="$transport"
+      log "$details"
+      log "$label transport=$transport"
+      return 0
+    fi
+    failures+=("$label ($transport): $details")
+  done
+  printf '%s\n' "${failures[@]}" >&2
+  return 1
 }
 
 probe_receiver() {
@@ -176,8 +169,8 @@ probe_receiver() {
   return "$probe_status"
 }
 
-hid_send_supports_receiver() {
-  [[ -x "$HID_SEND" ]] && "$HID_SEND" --help 2>&1 | grep -q -- '--expect-name'
+hid_send_supports_bluetooth() {
+  [[ -x "$HID_SEND" ]] && "$HID_SEND" --help 2>&1 | grep -q -- '--bluetooth-change-host'
 }
 
 build_hid_send() {
@@ -193,35 +186,6 @@ build_hid_send() {
   else
     log "Missing executable: $HID_SEND" >&2
     exit 1
-  fi
-}
-
-check_receiver_device() {
-  local slot="$1"
-  local expected_name="$2"
-  local command=("$HID_SEND" --receiver-info --vidpid "$RECEIVER_VIDPID"
-    --usage-page 0xff00 --usage "$RECEIVER_USAGE" --product "$RECEIVER_PRODUCT"
-    --device "$slot" --expect-name "$expected_name" --timeout-ms "$HIDPP_TIMEOUT_MS")
-  if [[ "$DRY_RUN" == "1" ]]; then
-    log "dry run: ${(q)command[@]}"
-    return 0
-  fi
-  "${command[@]}"
-}
-
-check_receiver() {
-  check_receiver_device "$KEYBOARD_SLOT" "$KEYBOARD_PRODUCT" &&
-    check_receiver_device "$MOUSE_SLOT" "$MOUSE_PRODUCT"
-}
-
-check_bluetooth_config() {
-  if [[ -z "$MOUSE_VIDPID" || -z "$MOUSE_FEATURE_INDEX" ]]; then
-    log "Bluetooth is not configured for MX Master 4. Verify MOUSE_VIDPID and MOUSE_FEATURE_INDEX first." >&2
-    return 1
-  fi
-  if [[ "$CHECK_ONLY" == "1" ]]; then
-    log "--check currently supports the verified Bolt receiver configuration only." >&2
-    return 1
   fi
 }
 
@@ -314,8 +278,8 @@ fi
 
 if [[ ! -x "$HID_SEND" ]]; then
   build_hid_send
-elif [[ "$LOGI_TRANSPORT" != "bluetooth" ]] && ! hid_send_supports_receiver; then
-  log "$HID_SEND lacks receiver identity checks; rebuilding"
+elif ! hid_send_supports_bluetooth; then
+  log "$HID_SEND lacks Bluetooth HID++ support; rebuilding"
   build_hid_send
 fi
 
@@ -324,25 +288,14 @@ if [[ "$PROBE_RECEIVER" == "1" ]]; then
   exit $?
 fi
 
-host_index_decimal="$(channel_to_host_index_decimal "$TARGET_CHANNEL")" || exit 2
-host_index="$(channel_to_host_index_hex "$TARGET_CHANNEL")" || exit 2
-
-if [[ "$LOGI_TRANSPORT" != "bluetooth" ]]; then
-  if check_receiver; then
-    [[ "$CHECK_ONLY" == "1" ]] && exit 0
-    send_receiver_slot "keyboard" "$KEYBOARD_SLOT" "$host_index_decimal" "$KEYBOARD_PRODUCT" || exit 1
-    wait_for_host
-    send_receiver_slot "mouse" "$MOUSE_SLOT" "$host_index_decimal" "$MOUSE_PRODUCT"
-    exit $?
-  fi
-  [[ "$LOGI_TRANSPORT" == "receiver" || "$CHECK_ONLY" == "1" ]] && exit 1
-  log "Receiver preflight failed; checking explicitly configured Bluetooth devices"
+if [[ "$DRY_RUN" == "1" && "$LOGI_TRANSPORT" == "auto" ]]; then
+  log "dry run: showing Bolt plan. If needed, verify Bluetooth per device (keyboard $KEYBOARD_VIDPID, mouse $MOUSE_VIDPID)."
 fi
+select_transport keyboard || exit 1
+select_transport mouse || exit 1
+[[ "$CHECK_ONLY" == "1" ]] && exit 0
 
-check_bluetooth_config || exit 1
-keyboard_payload="$(make_payload "$KEYBOARD_FEATURE_INDEX" "$host_index")"
-mouse_payload="$(make_payload "$MOUSE_FEATURE_INDEX" "$host_index")"
-send_device "keyboard" "$KEYBOARD_VIDPID" "$KEYBOARD_PRODUCT" "$keyboard_payload" || exit 1
+device_command change-host "$routes[keyboard]" keyboard || exit 1
 wait_for_host
-send_device "mouse" "$MOUSE_VIDPID" "$MOUSE_PRODUCT" "$mouse_payload"
+device_command change-host "$routes[mouse]" mouse
 exit $?

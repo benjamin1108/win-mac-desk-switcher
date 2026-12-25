@@ -12,6 +12,7 @@ BUNDLE_ID="${BUNDLE_ID:-local.win-mac-desk-switcher.to-windows}"
 M1DDC_PATH="${M1DDC_PATH:-$(command -v m1ddc || true)}"
 ICON_PATH="${ICON_PATH:-$ROOT_DIR/assets/AppIcon.icns}"
 SETUP_SETUID="${SETUP_SETUID:-0}"
+LOGITECH_APP="${LOGITECH_APP:-}"
 
 usage() {
   cat <<'EOF'
@@ -25,6 +26,8 @@ Options:
   --app-path PATH       Full output .app path. Overrides --app-name/--dist.
   --m1ddc PATH          m1ddc binary to bundle. Default: first in PATH.
   --icon PATH           .icns file to bundle. Default: ./assets/AppIcon.icns.
+  --logitech-app PATH   Keep an existing, signed 1.2.0 app for its original
+                        Logitech operations. The new shell needs no HID access.
   --setuid              Run sudo chown/chmod for bundled hid-send.
   --no-setuid           Do not run sudo chown/chmod. This is the default.
   -h, --help            Show this help.
@@ -67,6 +70,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --icon)
       ICON_PATH="$2"
+      shift 2
+      ;;
+    --logitech-app)
+      LOGITECH_APP="$2"
       shift 2
       ;;
     --setuid)
@@ -125,6 +132,9 @@ realpath_for_bundle() {
   fi
 }
 
+require_file "$ROOT_DIR/tools/launcher-macos.m" "macOS launcher source"
+require_file "$ROOT_DIR/tools/samsung-cec.m" "Samsung HDMI-CEC return helper"
+require_file "$ROOT_DIR/docs/MacTV-LICENSE" "MacTV license"
 require_file "$ROOT_DIR/tools/hid-send-macos.c" "macOS hid-send source"
 require_file "$ROOT_DIR/scripts/switch-to-windows-now.sh" "switch-to-windows script"
 require_file "$ROOT_DIR/scripts/switch-logitech-to-windows-macos.sh" "Logitech switch script"
@@ -136,17 +146,30 @@ if ! command -v cc >/dev/null 2>&1; then
 fi
 
 M1DDC_REAL="$(realpath_for_bundle "$M1DDC_PATH")"
+if [[ -n "$LOGITECH_APP" ]]; then
+  codesign --verify --deep --strict "$LOGITECH_APP"
+  [[ "$(plutil -extract CFBundleIdentifier raw "$LOGITECH_APP/Contents/Info.plist")" == "local.win-mac-desk-switcher.to-windows" ]]
+  [[ "$(plutil -extract CFBundleShortVersionString raw "$LOGITECH_APP/Contents/Info.plist")" == "1.2.0" ]]
+  BUNDLE_ID="local.win-mac-desk-switcher.display-launcher"
+fi
 
 printf 'Building %s\n' "$APP_PATH"
 
 rm -rf "$APP_PATH"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/bin" "$RESOURCES_DIR/scripts" "$RESOURCES_DIR/logs" "$FRAMEWORKS_DIR"
+if [[ -n "$LOGITECH_APP" ]]; then
+  mkdir -p "$CONTENTS_DIR/Helpers"
+  ditto "$LOGITECH_APP" "$CONTENTS_DIR/Helpers/Logitech.app"
+fi
 
 cc "$ROOT_DIR/tools/hid-send-macos.c" \
   -framework IOKit \
   -framework CoreFoundation \
   -o "$RESOURCES_DIR/bin/hid-send"
 cp "$M1DDC_REAL" "$RESOURCES_DIR/bin/m1ddc"
+cp "$ROOT_DIR/docs/MacTV-LICENSE" "$RESOURCES_DIR/MacTV-LICENSE"
+cc -fobjc-arc -Wall -Wextra -Werror "$ROOT_DIR/tools/samsung-cec.m" \
+  -framework Foundation -framework IOKit -o "$RESOURCES_DIR/bin/samsung-cec"
 cp "$ICON_PATH" "$RESOURCES_DIR/AppIcon.icns"
 cp "$ROOT_DIR/scripts/switch-to-windows-now.sh" "$RESOURCES_DIR/scripts/switch-to-windows-now.sh"
 cp "$ROOT_DIR/scripts/switch-logitech-to-windows-macos.sh" "$RESOURCES_DIR/scripts/switch-logitech-to-windows-macos.sh"
@@ -155,30 +178,8 @@ cp "$ROOT_DIR/tools/hid-send-macos.c" "$RESOURCES_DIR/bin/hid-send-macos.c"
 chmod 755 "$RESOURCES_DIR/bin/hid-send" "$RESOURCES_DIR/bin/m1ddc"
 chmod 755 "$RESOURCES_DIR/scripts/switch-to-windows-now.sh" "$RESOURCES_DIR/scripts/switch-logitech-to-windows-macos.sh"
 
-cat > "$MACOS_DIR/launcher" <<'EOF'
-#!/bin/zsh
-
-set -u
-
-APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-ROOT_DIR="$APP_DIR/Resources"
-LOG_DIR="$HOME/Library/Logs/win-mac-desk-switcher"
-
-mkdir -p "$LOG_DIR"
-
-export PATH="$ROOT_DIR/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export LOG_PATH="$LOG_DIR/switch-to-windows-now.log"
-
-cd "$ROOT_DIR" || exit 1
-"$ROOT_DIR/scripts/switch-to-windows-now.sh" "$@"
-result=$?
-if [[ "$result" -ne 0 && " $* " != *" --dry-run "* && "${DRY_RUN:-0}" != "1" ]]; then
-  /usr/bin/osascript -e 'display alert "切到 Windows 失败" message "请检查键鼠是否已连接，并确认输入监控权限。详情见 ~/Library/Logs/win-mac-desk-switcher/switch-to-windows-now.log。" as critical' || true
-fi
-exit "$result"
-EOF
-
-chmod 755 "$MACOS_DIR/launcher"
+cc -fobjc-arc -Wall -Wextra -Werror "$ROOT_DIR/tools/launcher-macos.m" \
+  -framework AppKit -framework IOKit -o "$MACOS_DIR/launcher"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -198,15 +199,15 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>
-  <string>3</string>
+  <string>5</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.1</string>
+  <string>1.3.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSInputMonitoringUsageDescription</key>
-  <string>需要发送 Logitech HID++ 命令来切换键盘和鼠标的 Easy-Switch 信道。</string>
+  <string>用于识别蓝牙连接的罗技键鼠并接收切换信道的回复。不会记录键入内容。</string>
 </dict>
 </plist>
 EOF
@@ -225,7 +226,8 @@ if [[ "$SETUP_SETUID" == "1" ]]; then
 fi
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_PATH"
+  codesign --force --sign - "$APP_PATH"
+  codesign --verify --deep --strict "$APP_PATH"
 fi
 
 printf 'Verifying bundled dependencies:\n'

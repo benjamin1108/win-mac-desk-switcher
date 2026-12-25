@@ -2,19 +2,45 @@
 
 这个项目用来在 Windows 和 Mac 之间自动切换鼠标、键盘和显示器。
 
-当前已实现：
+## 三星 Odyssey G80SD（Mac 版 1.3.0）
 
-- Windows 切到 Mac。
-- Mac 切回 Windows，默认把 Logitech 键鼠切到 1 号信道，并把显示器切到 DP1。
+Windows 使用 DisplayPort，Mac mini 使用 HDMI 2。键鼠切到 Windows 都用 1 号信道。回 Mac 时，Alto Keys K98M 用 2 号，蓝牙 MX Master 4 用 3 号。Windows 接收器沿用原来记录的键盘槽位 3、鼠标槽位 5，需在 Windows 机器上确认。
 
-Windows 切到 Mac 时会执行：
+1. 在三星的「设置 → 所有设置 → 连接 → 外部设备管理器」中打开「自动切换信号源+」和 Anynet+（HDMI-CEC）。[G80SD 手册第 114 页](https://www.manualowl.com/m/Samsung/G80SD/Manual/735662?page=114)说明了新信号激活时的自动选源功能。
+2. 打开 Mac 的「切到Windows」，待键鼠转到 Windows 后移动鼠标。Mac 会先检查 DDC。当前 G80SD 在 HDMI 上无法收发 DDC/CI，无法直接指定 DP，需由显示器检测到 Windows 新激活的 DP 信号。如果 DP 一直有信号或自动选源没有响应，用遥控器选择 DisplayPort。应用会短暂显示提示。
+3. Windows 使用下方三星命令或专用压缩包里的「切到Mac.bat」。Mac 应用每次成功发出键鼠切换指令后，最多等 12 小时，检测蓝牙鼠标重新连接并核对 Bolt 键盘，随后通过 HDMI-CEC 请求切回 Mac 并退出。仅在这台三星的自动选源模式下等待回连，无网络、无开机任务，不读取按键。如果 Mac 休眠、应用重启或 HDMI 切换未生效，用遥控器选择 HDMI 2。
 
-1. 把 Logitech 鼠标和键盘切到 Easy-Switch 2 号信道。
-2. 把显示器输入切到 Mac 的 Type-C 口。
+在仓库根目录运行 `python3 scripts/build-samsung-windows.py` 可生成 `dist/三星G80SD-Windows.zip`。解压后先运行「检查键鼠.bat」。
 
-Mac 端接力适配请先阅读 [设备信息与操作步骤](docs/mac-handoff-2026-10-25.md)。
+Windows PowerShell 的第一条命令只读检查，第二条切回 Mac。可选参数 `-IdleDP` 在双设备离线且只有一台确认通过 DP 连接的 G80SD 时，额外请求 Windows 让显示输出待机，便于下一次唤醒产生新信号。按系统策略可能触发锁屏。若鼠标重新配到 Mac 的 2 号信道，增加 `-MouseTargetChannel 2`。
 
-## 本机适配（2026-10-25）
+```powershell
+.\scripts\switch-to-mac-now.ps1 -SamsungG80SD -DryRun
+.\scripts\switch-to-mac-now.ps1 -SamsungG80SD
+```
+
+Mac 默认按显示器型号选择指令。G80SD 只在标准 DDC 能读取当前输入时才直接写入 DP 值 15。LG ULTRAGEAR+ 保留 `input-alt 208`。原 Windows 通用入口使用旧 LG 参数，三星请用专用入口。本机已确认 G80SD 的 HDMI 地址和 CEC 通信。用户反馈切换可用，日志记录了键鼠切向 Windows 和回连后请求 HDMI 2 的过程。显示器没有返回选源确认。
+
+重新构建时，若希望继续使用已获输入监控授权的原版键鼠程序，可用 `./scripts/build-macos-app.sh --logitech-app /Applications/切到Windows.app` 指向原版 1.2.0，或指向新版内的 `Contents/Helpers/Logitech.app`。输出目录应与原版分开。新版通过原版的检查和切换入口操作键鼠，原版内置的 LG 切屏命令会被跳过。HDMI-CEC 使用系统非公开接口，参考 [MacTV](https://github.com/pengchujin/MacTV) 的传输实现，附 [MIT 许可](docs/MacTV-LICENSE)。
+
+## LG ULTRAGEAR+ 及历史配置
+
+LG 配置下 Windows 用 DP1，Mac 用 Type-C。原接力流程参见[设备信息与操作步骤](docs/mac-handoff-2026-10-25.md)。
+
+## Mac 版 1.2.0（2026-12-23）
+
+在「应用程序」中打开「切到Windows」。默认先校验两台设备，然后把键盘切到 1 号信道，等待 3 秒再切鼠标，最后将 LG 显示器切到 DP1。蓝牙直连时，请在「系统设置 → 隐私与安全性 → 输入监控」中允许「切到Windows」。应用使用原生启动程序，系统会以应用名称显示权限。重新签名后可能需要再次确认。
+
+本机只读检查确认 Alto Keys K98M 通过 Bolt 的 slot 2 连接，MX Master 4 通过蓝牙直连，均在 2 号信道。以前的鼠标 slot 3 离线时，程序会单独核验蓝牙鼠标。键鼠仍可同时使用 Bolt。1.2.0 已验证设备识别和模拟切换，未执行实机切换。
+
+只读检查已安装的 App，在终端中执行下列命令。终端直接执行时 macOS 可能使用终端权限。要验证应用自身权限，请用下文第二条命令。
+
+```zsh
+/Applications/切到Windows.app/Contents/MacOS/launcher --check
+open -n -W -g --stdout "$HOME/Library/Logs/win-mac-desk-switcher/check.log" --stderr "$HOME/Library/Logs/win-mac-desk-switcher/check-error.log" /Applications/切到Windows.app --args --check
+```
+
+## 原有 Bolt 配置（2026-10-25）
 
 已通过 Windows 接收器查询和演练验证：键盘使用 slot 3，新鼠标 MX Master 4 使用 slot 5；旧鼠标 MX Master 3S 仍在 slot 4，本配置不再切换它。两台当前设备均位于物理 1 号信道，切到 Mac 时沿用物理 2 号信道。MX Master 4 的 CHANGE_HOST feature index 实测为 0x0E，由脚本动态查询，无须固定写入。
 
@@ -22,7 +48,7 @@ Mac 端接力适配请先阅读 [设备信息与操作步骤](docs/mac-handoff-2
 
 Mac 端也已完成只读实测和适配：通过 Bolt `046D:C548` 连接，HID++ 接口为 UsagePage `0xFF00` / Usage `0x0001`；键盘 Alto Keys K98M 在 **slot 2**，MX Master 4 在 **slot 3**，当前均为物理 2 号信道。键盘 CHANGE_HOST / HOSTS_INFO 为 `0x0A` / `0x0B`，鼠标为 `0x0E` / `0x0F`，每次运行动态查询。Mac 和 Windows 的配对表不同，不可互相覆盖。
 
-Mac 默认只使用已验证的 Bolt 配置，先读取两台设备名称并校验，再切到物理 1 号信道。设备不符、查询失败或明确的 HID 写入/协议错误会停止后续切换；默认顺序下不继续切屏。CHANGE_HOST 成功写入后可能因设备离开 Mac 而收不到回复，此时会注明实际切换待确认。已完成演练、协议/脚本回归测试和 App 构建；用户已确认键盘、MX Master 4、主显示器三项均正常切到 Windows。首次联调暴露 HID 回调内存生命周期问题，导致单键流程在键盘切走后中止；补执行鼠标与显示器后完成验收。已修复该崩溃并重装 1.1.1 版，AddressSanitizer 回归通过；最终修正版尚未再次完整实机切换。
+Mac 1.1.1 版只使用已验证的 Bolt 配置，先读取两台设备名称并校验，再切到物理 1 号信道。设备不符、查询失败或明确的 HID 写入/协议错误会停止后续切换；默认顺序下不继续切屏。CHANGE_HOST 成功写入后可能因设备离开 Mac 而收不到回复，此时会注明实际切换待确认。已完成演练、协议/脚本回归测试和 App 构建；用户已确认键盘、MX Master 4、主显示器三项均正常切到 Windows。首次联调暴露 HID 回调内存生命周期问题，导致单键流程在键盘切走后中止；补执行鼠标与显示器后完成验收。已修复该崩溃并重装 1.1.1 版，AddressSanitizer 回归通过；最终修正版尚未再次完整实机切换。
 
 ## 目录结构
 
@@ -46,7 +72,7 @@ win-mac-desk-switcher
 └─ logs                   运行后自动生成日志
 ```
 
-## 最常用：一键切到 Mac
+## LG 上一键切到 Mac
 
 双击：
 
@@ -66,7 +92,7 @@ win-mac-desk-switcher
 logs\switch-to-mac-now.log
 ```
 
-## Mac 上一键切到 Windows
+## LG 上从 Mac 一键切到 Windows
 
 Windows 连接在显示器的 DP1 口。Mac 端脚本默认使用 `m1ddc` 的 LG alternate DDC 命令切到 DP1：`input-alt 208`，也就是 `0xD0`。脚本会先把 Logitech 键盘和鼠标切到 Easy-Switch 1 号信道，再切显示器。显示器需要开启 DDC/CI：
 
@@ -141,19 +167,19 @@ logs/switch-to-windows-now.log
 dist/切到Windows.app
 ```
 
-bundle 会包含 app 专用的 IOKit 版 `hid-send`、`m1ddc` 和 Mac 侧切换脚本，不再依赖 Homebrew 的 `libhidapi` 动态库。打包脚本会对 app 做 ad-hoc 签名，方便 macOS 隐私设置识别它。第一次双击时如果系统没有弹出授权提示，可以到 `System Settings → Privacy & Security → Input Monitoring` 手动加入 `/Applications/切到Windows.app`。
+bundle 会包含 app 专用的 IOKit 版 `hid-send`、`m1ddc` 和 Mac 侧切换脚本，不再依赖 Homebrew 的 `libhidapi` 动态库。打包脚本编译原生启动程序并对 App 做 ad-hoc 签名。第一次双击时如果系统没有弹出授权提示，可以到 `System Settings → Privacy & Security → Input Monitoring` 手动加入 `/Applications/切到Windows.app`。
 
 ### Logitech 键鼠反向切换
 
-Mac 端默认通过 Logitech Bolt 接收器 `046D:C548` 发送 receiver HID++ `CHANGE_HOST`。先检查键盘和鼠标名称，再动态查询切换功能；不再自动使用旧鼠标蓝牙参数。当前默认配置：
+Mac 端分别为键盘和鼠标选择连接方式。先检查两台设备名称和功能，然后通过已核验的接口发送 HID++ `CHANGE_HOST`。
 
 ```text
 Bolt receiver：VID/PID 046D:C548
 HID++ 接口：UsagePage 0xFF00 / Usage 0x0001
 键盘：macOS receiver device 2，Alto Keys K98M
 鼠标：macOS receiver device 3，MX Master 4
-蓝牙回退键盘：Alto Keys K98M，VID/PID 046D:B38E，feature index 0x0A
-蓝牙鼠标：MX Master 4 的 VID/PID 和 feature index 未在蓝牙上验证，默认不配置
+蓝牙键盘：Alto Keys K98M，沿用 VID/PID 046D:B38E，本次未实测蓝牙键盘
+蓝牙鼠标：MX Master 4，VID/PID 046D:B042，HID++ 0xFF43/0x0202，设备地址 0
 目标：物理 1 号信道，即 Windows
 ```
 
@@ -170,7 +196,9 @@ HID++ 接口：UsagePage 0xFF00 / Usage 0x0001
 ./scripts/switch-logitech-to-windows-macos.sh --probe-receiver
 ```
 
-`--transport receiver` 是默认模式。保留的 `bluetooth` 和 `auto` 模式必须先明确设置并验证 `MOUSE_VIDPID`、`MOUSE_FEATURE_INDEX`，否则拒绝蓝牙发送；`auto` 只允许在接收器预检失败、尚未切走任何设备时尝试已配置的蓝牙模式。当前 Mac 没有连接蓝牙直连 MX Master 4，因此该路径未实测。
+`--transport auto` 默认先检查各自的 Bolt 槽位，缺少的设备再尝试蓝牙直连。可用 `--transport receiver` 或 `--transport bluetooth` 强制单一连接方式。两种连接都动态查询名称、CHANGE_HOST 和 HOSTS_INFO。切换前再次核对设备名称，开始切换后不会改用其他接口重发。`--dry-run` 不查询硬件，自动模式只展示首选的 Bolt 计划。用 `--check` 查看当前实际连接。
+
+MX Master 4 蓝牙接口的主用途为鼠标，HID++ 是同一设备上的另一组用途。实测 CHANGE_HOST 为 0x0E、HOSTS_INFO 为 0x0F。程序只接收匹配当前请求的回复，以免鼠标移动事件覆盖回复。
 
 查看 macOS HID 设备：
 
@@ -190,7 +218,7 @@ HID++ 接口：UsagePage 0xFF00 / Usage 0x0001
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\switch-to-mac-now.ps1 -DryRun
 ```
 
-## 自动监控模式
+## LG 自动监控模式
 
 双击：
 
@@ -281,4 +309,4 @@ cc tests/hid-send-macos-tests.c -Wall -Wextra -Werror -fsanitize=address -g \
 ASAN_OPTIONS=detect_stack_use_after_return=1 /tmp/hid-send-macos-tests
 ```
 
-脚本测试替换 HID/DDC 工具，覆盖演练无发送、名称预检失败、键鼠切换失败时停止切屏、空格路径和旧蓝牙配置禁用。原生协议测试使用模拟 IOKit，覆盖功能索引 0、设备名不符、写入失败、HID++ 1/2 错误和切换后的无回复。
+脚本测试替换 HID/DDC 工具，覆盖演练无发送、名称预检失败、键鼠切换失败时停止切屏、空格路径、Bolt 键盘搭配蓝牙鼠标及旧鼠标排除。原生协议测试使用模拟 IOKit，覆盖功能索引 0、设备名不符、写入失败、HID++ 1/2 错误和切换后的无回复。

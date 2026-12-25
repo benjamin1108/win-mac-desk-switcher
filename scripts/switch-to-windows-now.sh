@@ -8,7 +8,12 @@ DISPLAY_INDEX="${DISPLAY_INDEX:-1}"
 INPUT_SOURCE="${INPUT_SOURCE:-15}"
 LG_ALT_INPUT_SOURCE="${LG_ALT_INPUT_SOURCE:-0xD0}"
 DDC_BACKEND="${DDC_BACKEND:-auto}"
-DDC_METHOD="${DDC_METHOD:-lg-alt}"
+DDC_METHOD="${DDC_METHOD:-auto}"
+CHECK_DISPLAY=0
+SAMSUNG_AUTO=0
+RETURN_HELPER="$ROOT_DIR/bin/samsung-cec"
+MOUSE_BLUETOOTH=0
+KEYBOARD_RECEIVER=0
 DISPLAY_FIRST="${DISPLAY_FIRST:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 DDC_COMMAND="${DDC_COMMAND:-}"
@@ -26,13 +31,14 @@ Options:
   --input N            Standard DDC input source value. Default: 15 (0x0f, DP1)
   --lg-alt-input N     LG alternate input source value. Default: 0xD0 (DP1)
   --backend NAME       auto, m1ddc, betterdisplay, or ddcctl. Default: auto
-  --method NAME        lg-alt or standard. Default: lg-alt
+  --method NAME        auto (detect monitor), lg-alt or standard. Default: auto
+  --check-display      Identify the display and check its control path only.
   --ddc-command CMD    Custom display switch command.
   --logi-command CMD   Optional Logitech switch command.
   --no-logi            Skip Logitech switch.
   --logi-channel N     Logitech Easy-Switch target channel. Default: 1.
   --display-first      Switch display before running Logitech command.
-  --dry-run            Print commands without executing them.
+  --dry-run            List displays and print the plan without switching.
   -h, --help           Show this help.
 
 Environment variables with the same names are also supported:
@@ -83,16 +89,22 @@ run_shell_command() {
   local output_line
   while IFS= read -r output_line; do
     log "OUTPUT" "$label: $output_line"
+    if [[ "$label" == "Logitech switch" && "$output_line" == "mouse transport=bluetooth" ]]; then
+      MOUSE_BLUETOOTH=1
+    fi
+    if [[ "$label" == "Logitech switch" && "$output_line" == "keyboard transport=receiver" ]]; then
+      KEYBOARD_RECEIVER=1
+    fi
   done < "$output_file"
   rm -f "$output_file"
   log "ACTION" "$label exit code: $exit_code"
   return "$exit_code"
 }
 
-switch_display() {
+prepare_display() {
   if [[ -n "$DDC_COMMAND" ]]; then
-    run_shell_command "display switch" "$DDC_COMMAND"
-    return $?
+    log "INFO" "Using custom display command"
+    return 0
   fi
 
   if [[ "$DDC_BACKEND" == "auto" && "$(command -v m1ddc)" != "" ]]; then
@@ -101,6 +113,74 @@ switch_display() {
     DDC_BACKEND="betterdisplay"
   elif [[ "$DDC_BACKEND" == "auto" ]]; then
     DDC_BACKEND="ddcctl"
+  fi
+
+  if [[ "$DDC_METHOD" != "auto" ]]; then
+    [[ "$DDC_METHOD" == "standard" || "$DDC_METHOD" == "lg-alt" ]] && return 0
+    log "ERROR" "Unknown display method: $DDC_METHOD"
+    return 2
+  fi
+  if ! command -v m1ddc >/dev/null 2>&1; then
+    if [[ "$DDC_BACKEND" == "m1ddc" ]]; then
+      log "ERROR" "m1ddc not found"
+      return 127
+    fi
+    DDC_METHOD=standard
+    return 0
+  fi
+
+  # Inspect just the requested row, including the index. Never infer that
+  # display 1 is an LG from the presence of an LG elsewhere in the list.
+  local listing row monitor="" current
+  listing="$(m1ddc display list)" || return 1
+  for row in "${(@f)listing}"; do
+    if [[ "$row" == "[$DISPLAY_INDEX] "* ]]; then
+      monitor="${row#*] }"
+      monitor="${monitor% (*)}"
+      break
+    fi
+  done
+  if [[ -z "$monitor" ]]; then
+    log "ERROR" "Display $DISPLAY_INDEX not found. No devices switched."
+    return 1
+  fi
+  DDC_METHOD=standard
+  case "$monitor" in
+    "LG ULTRAGEAR"*) DDC_METHOD=lg-alt ;;
+    "Odyssey G80SD")
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log "INFO" "dry run: check DDC input before switching. If unavailable, use Samsung Auto Source Switch+ (DP)."
+      elif current="$(m1ddc display "$DISPLAY_INDEX" get input 2>&1)" && [[ "$current" == <1-255> ]]; then
+        log "INFO" "Samsung DDC input=$current. Target DP=$INPUT_SOURCE."
+      else
+        SAMSUNG_AUTO=1
+        log "WARN" "Samsung G80SD DDC unavailable ($current). Windows: DisplayPort. Mac: HDMI. Auto Source Switch+ requires a newly active DP signal."
+        if [[ -x "$RETURN_HELPER" ]]; then
+          local probe
+          if probe="$("$RETURN_HELPER" --check 2>&1)"; then
+            log "INFO" "$probe"
+          else
+            log "WARN" "HDMI-CEC return unavailable: $probe"
+          fi
+        fi
+        if [[ "$LOGI_ENABLED" != 1 && "$CHECK_DISPLAY" != 1 ]]; then
+          log "ERROR" "No direct DP switch available. Select DisplayPort with the monitor remote."
+          return 1
+        fi
+      fi
+      ;;
+  esac
+  log "INFO" "monitor=$monitor method=$DDC_METHOD samsung_auto=$SAMSUNG_AUTO"
+}
+
+switch_display() {
+  if [[ -n "$DDC_COMMAND" ]]; then
+    run_shell_command "display switch" "$DDC_COMMAND"
+    return $?
+  fi
+  if [[ "$SAMSUNG_AUTO" == 1 ]]; then
+    log "WARN" "DP selection unconfirmed. If Mac remains visible, select DisplayPort on the Samsung remote."
+    return 0
   fi
 
   if [[ "$DDC_BACKEND" == "m1ddc" ]]; then
@@ -231,6 +311,10 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN="1"
       shift
       ;;
+    --check-display)
+      CHECK_DISPLAY=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -243,6 +327,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$DISPLAY_INDEX" != <1-999> && -z "$DDC_COMMAND" ]]; then
+  log "ERROR" "Expected a numeric display index"
+  exit 2
+fi
+prepare_display || exit $?
+[[ "$CHECK_DISPLAY" == 1 ]] && exit 0
 log "INFO" "manual switch to Windows started"
 log "INFO" "display=$DISPLAY_INDEX input=$INPUT_SOURCE lg_alt_input=$LG_ALT_INPUT_SOURCE backend=$DDC_BACKEND method=$DDC_METHOD display_first=$DISPLAY_FIRST dry_run=$DRY_RUN"
 
@@ -266,6 +356,15 @@ else
 fi
 
 if [[ "$display_ok" -eq 0 && "$logi_ok" -eq 0 ]]; then
+  if [[ "$SAMSUNG_AUTO" == 1 ]]; then
+    log "INFO" "Logitech commands completed. Waiting for a new Windows DP signal; display selection unverified."
+    if [[ "$MOUSE_BLUETOOTH" == 1 && "$KEYBOARD_RECEIVER" == 1 && "$LOGI_TARGET_CHANNEL" == 1 && -x "$RETURN_HELPER" ]]; then
+      "$RETURN_HELPER" --watch-return </dev/null >>"$LOG_PATH" 2>&1 &!
+    fi
+    # Signal the native launcher to show a brief, non-blocking DP hint.
+    [[ "${DESK_SWITCHER_GUI:-0}" == 1 ]] && exit 10
+    exit 0
+  fi
   log "ACTION" "manual switch to Windows finished"
   exit 0
 fi

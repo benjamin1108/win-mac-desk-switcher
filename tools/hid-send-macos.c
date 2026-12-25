@@ -29,6 +29,8 @@ static void usage(const char *argv0) {
         "  --receiver-change-host   Send Logitech receiver HID++ CHANGE_HOST.\n"
         "  --receiver-ping          Send a harmless Logitech receiver HID++ ping.\n"
         "  --receiver-info          Read device name, CHANGE_HOST and HOSTS_INFO.\n"
+        "  --bluetooth-info         Query a direct Bluetooth HID++ device (requires --vidpid and --expect-name).\n"
+        "  --bluetooth-change-host  Verify a direct Bluetooth device and switch hosts.\n"
         "  --expect-name TEXT       Require this exact paired device name.\n"
         "  --device N               Receiver HID++ device/slot number.\n"
         "  --target-host-index N     Zero-based target host index.\n"
@@ -137,7 +139,8 @@ static void print_device(IOHIDDeviceRef device) {
 struct hid_reply_context {
     unsigned char report[256];
     CFIndex report_len;
-    int got_report;
+    unsigned char device, feature, function;
+    int status;
 };
 
 static double now_ms(void) {
@@ -152,12 +155,23 @@ static void input_report_callback(void *context, IOReturn result, void *sender, 
     (void)type;
     (void)report_id;
     struct hid_reply_context *ctx = (struct hid_reply_context *)context;
-    if (!ctx || result != kIOReturnSuccess || report_length <= 0) return;
+    // Mouse motion and HID++ notifications share the same Bluetooth interface.
+    // Keep only the first matching response, even if IOKit delivers a batch.
+    if (!ctx || ctx->status || result != kIOReturnSuccess || report_length < 4) return;
+    if (report[0] != 0x10 && report[0] != 0x11) return;
+    if (report[1] != ctx->device && report[1] != (unsigned char)(ctx->device ^ 0xFF)) return;
+    if (report[2] == ctx->feature && report[3] == ctx->function) {
+        ctx->status = 1;
+    } else if (report_length >= 6 && (report[2] == 0x8F || report[2] == 0xFF) &&
+               report[3] == ctx->feature && report[4] == ctx->function) {
+        ctx->status = -1;
+    } else {
+        return;
+    }
     CFIndex copy_len = report_length;
     if (copy_len > (CFIndex)sizeof(ctx->report)) copy_len = (CFIndex)sizeof(ctx->report);
     memcpy(ctx->report, report, (size_t)copy_len);
     ctx->report_len = copy_len;
-    ctx->got_report = 1;
     CFRunLoopStop(CFRunLoopGetCurrent());
 }
 
@@ -186,6 +200,9 @@ static int send_hidpp_request(IOHIDDeviceRef device, const unsigned char *output
     static unsigned char input_buffer[256];
     size_t reply_capacity = *reply_len;
     memset(&ctx, 0, sizeof(ctx));
+    ctx.device = (unsigned char)reply_dev;
+    ctx.feature = (unsigned char)feature_index;
+    ctx.function = (unsigned char)((function_id & 0xF0) | 0x02);
     memset(input_buffer, 0, sizeof(input_buffer));
     *reply_len = 0;
 
@@ -201,36 +218,16 @@ static int send_hidpp_request(IOHIDDeviceRef device, const unsigned char *output
     }
 
     double deadline = now_ms() + (double)timeout_ms;
-    while (now_ms() < deadline) {
-        ctx.got_report = 0;
+    while (!ctx.status && now_ms() < deadline) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
-        if (!ctx.got_report) continue;
-        if (ctx.report_len < 4) continue;
-        if (ctx.report[0] != 0x10 && ctx.report[0] != 0x11) continue;
-        if (ctx.report[1] != (unsigned char)reply_dev && ctx.report[1] != (unsigned char)(reply_dev ^ 0xFF)) continue;
-        if (ctx.report[2] == (unsigned char)(feature_index & 0xFF) &&
-            ctx.report[3] == (unsigned char)((function_id & 0xF0) | 0x02)) {
-            size_t copy_len = (size_t)ctx.report_len;
-            if (copy_len > reply_capacity) copy_len = reply_capacity;
-            memcpy(reply, ctx.report, copy_len);
-            *reply_len = copy_len;
-            stop_reports(device);
-            return 1;
-        }
-        if (ctx.report_len >= 6 && (ctx.report[2] == 0x8F || ctx.report[2] == 0xFF) &&
-            ctx.report[3] == (unsigned char)(feature_index & 0xFF) &&
-            ctx.report[4] == (unsigned char)((function_id & 0xF0) | 0x02)) {
-            size_t copy_len = (size_t)ctx.report_len;
-            if (copy_len > reply_capacity) copy_len = reply_capacity;
-            memcpy(reply, ctx.report, copy_len);
-            *reply_len = copy_len;
-            stop_reports(device);
-            return -1;
-        }
     }
 
     stop_reports(device);
-    return 0;
+    size_t copy_len = (size_t)ctx.report_len;
+    if (copy_len > reply_capacity) copy_len = reply_capacity;
+    memcpy(reply, ctx.report, copy_len);
+    *reply_len = copy_len;
+    return ctx.status;
 }
 
 static int hidpp_feature_request(IOHIDDeviceRef device, int devnumber, int feature_index, int function_id,
@@ -397,11 +394,10 @@ int main(int argc, char **argv) {
     int have_usage = 0;
     const char *product_filter = NULL;
     char *send_text = NULL;
-    int receiver_change_host_mode = 0;
-    int receiver_ping_mode = 0;
-    int receiver_info_mode = 0;
+    int change_host_mode = 0, info_mode = 0, receiver_ping_mode = 0;
+    int bluetooth = 0, receiver = 0;
     const char *expected_name = NULL;
-    int receiver_device = -1;
+    int device_number = -1;
     int target_host_index = -1;
     int timeout_ms = 1500;
 
@@ -433,43 +429,24 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--recv") == 0) {
             if (i + 1 < argc && argv[i + 1][0] != '-') i++;
         } else if (strcmp(argv[i], "--receiver-change-host") == 0) {
-            receiver_change_host_mode = 1;
-            if (!have_vidpid) {
-                vid = 0x046D;
-                pid = 0xC548;
-                have_vidpid = 1;
-            }
-            if (!have_usage_page) {
-                usage_page = 0xFF00;
-                have_usage_page = 1;
-            }
-            if (!product_filter) {
-                product_filter = "USB Receiver";
-            }
+            receiver = change_host_mode = 1;
+        } else if (strcmp(argv[i], "--receiver-info") == 0) {
+            receiver = info_mode = 1;
+        } else if (strcmp(argv[i], "--receiver-ping") == 0) {
+            receiver = receiver_ping_mode = 1;
+        } else if (strcmp(argv[i], "--bluetooth-info") == 0) {
+            bluetooth = info_mode = 1;
+        } else if (strcmp(argv[i], "--bluetooth-change-host") == 0) {
+            bluetooth = change_host_mode = 1;
         } else if (strcmp(argv[i], "--expect-name") == 0 && i + 1 < argc) {
             expected_name = argv[++i];
-        } else if (strcmp(argv[i], "--receiver-ping") == 0 || strcmp(argv[i], "--receiver-info") == 0) {
-            if (strcmp(argv[i], "--receiver-info") == 0) receiver_info_mode = 1;
-            else receiver_ping_mode = 1;
-            if (!have_vidpid) {
-                vid = 0x046D;
-                pid = 0xC548;
-                have_vidpid = 1;
-            }
-            if (!have_usage_page) {
-                usage_page = 0xFF00;
-                have_usage_page = 1;
-            }
-            if (!product_filter) {
-                product_filter = "USB Receiver";
-            }
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             unsigned int value = 0;
             if (!parse_int(argv[++i], &value) || value < 1 || value > 6) {
                 fprintf(stderr, "Invalid --device\n");
                 return 2;
             }
-            receiver_device = (int)value;
+            device_number = (int)value;
         } else if (strcmp(argv[i], "--target-host-index") == 0 && i + 1 < argc) {
             unsigned int value = 0;
             if (!parse_int(argv[++i], &value) || value > 2) {
@@ -493,16 +470,25 @@ int main(int argc, char **argv) {
         }
     }
 
-    int receiver_mode = receiver_change_host_mode || receiver_ping_mode || receiver_info_mode;
-    if (list + receiver_change_host_mode + receiver_ping_mode + receiver_info_mode + (send_text != NULL) != 1 ||
-        (receiver_mode && receiver_device < 1) ||
-        (receiver_change_host_mode && target_host_index < 0)) {
+    if (list + change_host_mode + receiver_ping_mode + info_mode + (send_text != NULL) != 1 ||
+        (receiver && (bluetooth || device_number < 1)) ||
+        (bluetooth && (!have_vidpid || vid != 0x046D || !expected_name || !*expected_name ||
+                       device_number != -1 || have_usage_page || have_usage)) ||
+        (change_host_mode && target_host_index < 0) || (send_text && !have_vidpid)) {
         usage(argv[0]);
         return 2;
     }
-    if (receiver_mode && !have_usage) {
-        usage_id = 0x0001;
-        have_usage = 1;
+    if (receiver) {
+        if (!have_vidpid) { vid = 0x046D; pid = 0xC548; }
+        if (!have_usage_page) usage_page = 0xFF00;
+        if (!have_usage) usage_id = 0x0001;
+        have_usage_page = have_usage = 1;
+        if (!product_filter) product_filter = "USB Receiver";
+    }
+    if (bluetooth) {
+        // Direct devices use address 0 instead of a Bolt slot.
+        device_number = 0;
+        product_filter = expected_name;
     }
     IOHIDManagerRef manager = create_manager();
     if (!manager) {
@@ -536,25 +522,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (receiver_mode) {
-        if (receiver_device < 0 || (receiver_change_host_mode && (target_host_index < 0 || target_host_index > 2))) {
-            usage(argv[0]);
-            free(device_list);
-            CFRelease(devices);
-            CFRelease(manager);
-            return 2;
-        }
-    } else if (!have_vidpid || !send_text) {
-        usage(argv[0]);
-        free(device_list);
-        CFRelease(devices);
-        CFRelease(manager);
-        return 2;
-    }
-
     unsigned char bytes[256];
     size_t byte_count = 0;
-    if (!receiver_mode) {
+    if (send_text) {
         byte_count = sizeof(bytes);
         char *send_copy = strdup(send_text);
         if (!send_copy || !parse_bytes(send_copy, bytes, &byte_count)) {
@@ -576,8 +546,21 @@ int main(int argc, char **argv) {
         if (have_usage_page && (unsigned int)get_int_property(device, CFSTR(kIOHIDPrimaryUsagePageKey)) != usage_page) continue;
         if (have_usage && (unsigned int)get_int_property(device, CFSTR(kIOHIDPrimaryUsageKey)) != usage_id) continue;
         if (!product_matches(device, product_filter)) continue;
+        if (bluetooth) {
+            char transport[64];
+            copy_string_property(device, CFSTR(kIOHIDTransportKey), transport, sizeof(transport));
+            if (strcmp(transport, "Bluetooth Low Energy") && strcmp(transport, "Bluetooth")) continue;
+            // MX Master 4 advertises a mouse as its primary usage. HID++ is
+            // a second collection in the same report descriptor.
+            if (!IOHIDDeviceConformsTo(device, 0xFF43, 0x0202)) continue;
+            if (match) {
+                fprintf(stderr, "Multiple Bluetooth devices match %s\n", expected_name);
+                match = NULL;
+                break;
+            }
+        }
         match = device;
-        break;
+        if (!bluetooth) break;
     }
 
     if (!match) {
@@ -600,11 +583,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (receiver_info_mode || (receiver_change_host_mode && expected_name)) {
-        int result = receiver_info_mode
-            ? receiver_info(match, receiver_device, timeout_ms, expected_name)
-            : check_device_name(match, receiver_device, timeout_ms, expected_name);
-        if (receiver_info_mode || result != 0) {
+    if (info_mode || (change_host_mode && expected_name)) {
+        int result = info_mode
+            ? receiver_info(match, device_number, timeout_ms, expected_name)
+            : check_device_name(match, device_number, timeout_ms, expected_name);
+        if (info_mode || result != 0) {
             IOHIDDeviceClose(match, kIOHIDOptionsTypeNone);
             free(device_list);
             CFRelease(devices);
@@ -614,7 +597,7 @@ int main(int argc, char **argv) {
     }
 
     if (receiver_ping_mode) {
-        int result = receiver_ping(match, receiver_device, timeout_ms);
+        int result = receiver_ping(match, device_number, timeout_ms);
         IOHIDDeviceClose(match, kIOHIDOptionsTypeNone);
         free(device_list);
         CFRelease(devices);
@@ -622,8 +605,8 @@ int main(int argc, char **argv) {
         return result;
     }
 
-    if (receiver_change_host_mode) {
-        int result = receiver_change_host(match, receiver_device, target_host_index, timeout_ms);
+    if (change_host_mode) {
+        int result = receiver_change_host(match, device_number, target_host_index, timeout_ms);
         IOHIDDeviceClose(match, kIOHIDOptionsTypeNone);
         free(device_list);
         CFRelease(devices);
