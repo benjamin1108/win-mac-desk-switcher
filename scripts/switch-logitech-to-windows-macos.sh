@@ -7,18 +7,33 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 # action, and leave all display policy to the enclosing application.
 OLD_APP="$ROOT_DIR/../Helpers/Logitech.app"
 if [[ -d "$OLD_APP" && "${DRY_RUN:-0}" != 1 && ( "${1:-}" == "--check" || "${1:-}" == "--target-channel" ) && $# -le 2 ]]; then
+  open_env=()
   if [[ "$1" == "--check" && $# == 1 ]]; then
     args=(--check)
     expect='mouse transport='
   elif [[ "$1" == "--target-channel" && "${2:-}" == [1-3] ]]; then
+    # Launch Services does not inherit shell variables reliably. Pass the
+    # value only to this invocation of the original, signed HID component.
+    delay="${INTER_DEVICE_DELAY:-3}"
+    [[ "$delay" =~ '^[0-9]+([.][0-9]+)?$' ]] || exit 2
+    open_env=(--env "INTER_DEVICE_DELAY=$delay")
     args=(--logi-channel "$2" --ddc-command /usr/bin/true)
+    if [[ "${LOGI_PARALLEL:-0}" == 1 ]]; then
+      # The signed 1.2.0 component's built-in sequence is serial. Use its
+      # documented command hook with this bundle's dispatcher and its own
+      # HID executable. The explicit --parallel option runs the worker
+      # directly, so this launches the signed app only once.
+      worker="${0:A}"
+      hid="$OLD_APP/Contents/Resources/bin/hid-send"
+      args+=(--logi-command "HID_SEND=${(q)hid} /bin/zsh ${(q)worker} --parallel --target-channel $2")
+    fi
     expect='manual switch to Windows finished'
   else
     exit 2
   fi
   check_dir="$(mktemp -d "${TMPDIR:-/tmp}/logitech-switch.XXXXXXXX")" || exit 1
   trap 'rm -f "$check_dir/out" "$check_dir/err"; rmdir "$check_dir"' EXIT
-  /usr/bin/open -n -W -g --stdout "$check_dir/out" --stderr "$check_dir/err" "$OLD_APP" --args "${args[@]}" || exit 1
+  /usr/bin/open -n -W -g "${open_env[@]}" --stdout "$check_dir/out" --stderr "$check_dir/err" "$OLD_APP" --args "${args[@]}" || exit 1
   sed -e 's/^.*\[OUTPUT\] Logitech switch: //' "$check_dir/out"
   cat "$check_dir/err" >&2
   if [[ "$1" == "--check" ]]; then
@@ -39,6 +54,7 @@ TARGET_CHANNEL="${TARGET_CHANNEL:-1}"
 DRY_RUN="${DRY_RUN:-0}"
 PROBE_RECEIVER="${PROBE_RECEIVER:-0}"
 CHECK_ONLY=0
+PARALLEL="${LOGI_PARALLEL:-0}"
 LOGI_TRANSPORT="${LOGI_TRANSPORT:-auto}"
 RECEIVER_VIDPID="${RECEIVER_VIDPID:-046D:C548}"
 RECEIVER_PRODUCT="${RECEIVER_PRODUCT:-USB Receiver}"
@@ -64,6 +80,7 @@ Options:
   --hidpp-timeout-ms N     HID++ reply timeout. Default: 1500.
   --probe-receiver         Read online receiver devices, names and host information.
   --check                  Verify both configured devices without switching.
+  --parallel               Dispatch both changes together on distinct HID interfaces.
   --inter-delay SECONDS    Seconds to wait between keyboard and mouse switch
                            so a sleeping Windows host has time to wake via
                            HID before the mouse probes the new channel.
@@ -234,6 +251,10 @@ while [[ $# -gt 0 ]]; do
       PROBE_RECEIVER="1"
       shift
       ;;
+    --parallel)
+      PARALLEL=1
+      shift
+      ;;
     --inter-delay)
       INTER_DEVICE_DELAY="$2"
       shift 2
@@ -294,6 +315,24 @@ fi
 select_transport keyboard || exit 1
 select_transport mouse || exit 1
 [[ "$CHECK_ONLY" == "1" ]] && exit 0
+
+# Never run two HID++ transactions concurrently on one Bolt receiver.
+# Complete both identity checks above before allowing either host change.
+if [[ "$PARALLEL" == 1 && "$DRY_RUN" != 1 && ( "$routes[keyboard]" != "$routes[mouse]" ||
+        ( "$routes[keyboard]" == bluetooth && "$KEYBOARD_VIDPID" != "$MOUSE_VIDPID" ) ) ]]; then
+  log "Dispatching keyboard and mouse in parallel"
+  device_command change-host "$routes[keyboard]" keyboard &
+  keyboard_pid=$!
+  device_command change-host "$routes[mouse]" mouse &
+  mouse_pid=$!
+  wait "$keyboard_pid"
+  keyboard_rc=$?
+  wait "$mouse_pid"
+  mouse_rc=$?
+  log "Host change results: keyboard=$keyboard_rc mouse=$mouse_rc"
+  (( keyboard_rc == 0 && mouse_rc == 0 )) || exit 1
+  exit 0
+fi
 
 device_command change-host "$routes[keyboard]" keyboard || exit 1
 wait_for_host

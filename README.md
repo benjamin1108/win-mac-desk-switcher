@@ -2,7 +2,7 @@
 
 这个项目用来在 Windows 和 Mac 之间自动切换鼠标、键盘和显示器。
 
-## 三星 Odyssey G80SD（Mac 版 1.4.0）
+## 三星 Odyssey G80SD（Mac 版 1.4.2）
 
 Windows 接 DisplayPort，Mac mini 接 HDMI 2。两台电脑的键鼠信道保持原配置。打开「切到Windows」即可从 Mac 切去 Windows，Windows 端无需运行显示器切换程序。无需 BetterDisplay、SmartThings 或自动切换信号源+。
 
@@ -20,7 +20,7 @@ Windows 接 DisplayPort，Mac mini 接 HDMI 2。两台电脑的键鼠信道保�
 
 ### 操作顺序
 
-- **切到 Windows**。先检查键鼠，再通过本地加密连接读取显示器的输入源，向 Tizen 发出一次 `launch.extsource`。等 `get.extsources` 确认 DisplayPort 为当前输入后，才将键盘和鼠标切到 1 号信道。首次读取已在目标输入时跳过选源命令。仅切画面可以执行 `launcher --no-logi`，该命令会真实切屏。
+- **切到 Windows**。先检查键鼠，再通过本地加密连接读取显示器的输入源，向 Tizen 发出一次 `launch.extsource`。等 `get.extsources` 确认 DisplayPort 为当前输入后，才将键盘和鼠标切到 1 号信道。1.4.2 预检通过后并行发送 Bolt 键盘和蓝牙鼠标的切换指令。两者共用一个 Bolt 接收器时按顺序发送，以免同一接口上的指令互相干扰。若 Windows 从睡眠中恢复较慢，可设置环境变量 `INTER_DEVICE_DELAY=3` 恢复键盘先切、3 秒后再切鼠标。首次读取已在目标输入时跳过选源命令。仅切画面可以执行 `launcher --no-logi`，该命令会真实切屏。
 - **失败处理**。联系不上显示器、找不到 DP 或未能核实当前输入时，不发键鼠切换指令。如果已请求切屏但确认超时，或切屏后键鼠切换报错，应用会请求恢复 HDMI 2。如果某个外设已切走，请用该设备的 Easy-Switch 键返回。选中 DP 不保证 Windows 正在输出画面。
 - **回到 Mac**。在 Windows 上用「切到Mac.bat」或手动将 Bolt 键盘切回 2 号信道、蓝牙 MX Master 4 切回 3 号信道。Mac 上的一次性进程最多等待 12 小时，检测到鼠标回连且核实键盘在 2 号信道后，直接选择 HDMI 2。局域网回切未确认时再请求 HDMI-CEC 回切。该进程不读取按键，重启后失效。
 - **实测范围**。这台 G80SD 上已实测单条命令切到 DP 和单条命令切回 HDMI 2，两个方向均独立回读成功，未操作键鼠。完整流程用替身测试，实机联动尚未验收。协议参考 [SamsungTV Smart 的 MobileBFF 实现](https://github.com/TheFab21/ha-samsungtv-smart/blob/84b924c8d7889756a03d94c7c58dfdc08d6e7832/custom_components/samsungtv_smart/api/mobilebff.py)。

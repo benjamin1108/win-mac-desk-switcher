@@ -19,7 +19,7 @@ class MacSwitchTests(unittest.TestCase):
         self.calls = self.root / 'calls.jsonl'
         fake = self.root / 'fake-hid'
         fake.write_text('''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 args = sys.argv[1:]
 if args == ['--help']:
     print('--expect-name --bluetooth-change-host'); sys.exit(0)
@@ -28,6 +28,18 @@ with open(os.environ['CALLS'], 'a') as f:
 slot = args[args.index('--device') + 1] if '--device' in args else ''
 if '--receiver-info' in args and slot == os.environ.get('FAIL_INFO'):
     sys.exit(1)
+if os.environ.get('EXPECT_PARALLEL') and args[0].endswith('-change-host'):
+    # Both writes must start before either simulated device will reply.
+    own = 'keyboard' if args[0].startswith('--receiver-') else 'mouse'
+    other = 'mouse' if own == 'keyboard' else 'keyboard'
+    path = os.environ['CALLS'] + '.'
+    open(path + own, 'w').close()
+    for _ in range(200):
+        if os.path.exists(path + other):
+            break
+        time.sleep(.01)
+    else:
+        sys.exit(9)
 if '--receiver-change-host' in args and slot == os.environ.get('FAIL_SWITCH'):
     sys.exit(1)
 if args[0].startswith('--bluetooth-'):
@@ -60,7 +72,8 @@ fi
                     'MOUSE_VIDPID', 'KEYBOARD_VIDPID', 'LOGI_COMMAND',
                     'FAIL_INFO', 'FAIL_SWITCH', 'BT_DEVICE', 'FAIL_BT_SWITCH',
                     'DDC_METHOD', 'DDC_BACKEND', 'DISPLAY_INDEX', 'DISPLAY_FIRST',
-                    'INPUT_SOURCE', 'LOGI_ENABLED', 'DESK_SWITCHER_GUI', 'NETWORK_RESULT']:
+                    'INPUT_SOURCE', 'LOGI_ENABLED', 'DESK_SWITCHER_GUI', 'NETWORK_RESULT',
+                    'EXPECT_PARALLEL', 'LOGI_PARALLEL']:
             self.env.pop(key, None)
 
     def tearDown(self):
@@ -118,11 +131,55 @@ print -r -- "${0:t} $*" >> "$CALLS"
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
         self.assertEqual(self.recorded(), ['samsung-input --check', 'samsung-cec --check'])
 
+    def test_signed_helper_delay_is_passed_through_launch_services(self):
+        self.samsung()
+        self.env.pop('INTER_DEVICE_DELAY')
+        # Build a dummy bundle layout and capture the open arguments. The
+        # signed child has its own 3-second default and cannot be edited.
+        resources = self.root / 'Contents' / 'Resources'
+        (resources.parent / 'Helpers' / 'Logitech.app').mkdir(parents=True)
+        resources.mkdir()
+        for folder in ('scripts', 'bin'):
+            shutil.move(self.root / folder, resources / folder)
+        wrapper = resources / 'scripts' / 'switch-logitech-to-windows-macos.sh'
+        wrapper.write_text(wrapper.read_text().replace('/usr/bin/open', 'fake-open'))
+        fake_open = self.root / 'fake-open'
+        fake_open.write_text("""#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+out = args[args.index('--stdout') + 1]
+open(args[args.index('--stderr') + 1], 'w').close()
+if '--check' in args:
+    print('keyboard transport=receiver', file=open(out, 'w'))
+    print('mouse transport=bluetooth', file=open(out, 'a'))
+else:
+    print(args[args.index('--env') + 1], file=open(os.environ['CALLS'], 'a'))
+    if '--logi-command' in args:
+        print(args[args.index('--logi-command') + 1], file=open(os.environ['CALLS'], 'a'))
+    print('test manual switch to Windows finished', file=open(out, 'w'))
+""")
+        fake_open.chmod(0o755)
+        for display, override, expected in [('1', None, '0'), ('1', '0.5', '0.5'), ('2', None, '3')]:
+            with self.subTest(display=display, override=override):
+                env = self.env.copy()
+                if override is not None:
+                    env['INTER_DEVICE_DELAY'] = override
+                self.calls.write_text('')
+                result = subprocess.run(['/bin/zsh', str(resources / 'scripts' / 'switch-to-windows-now.sh'),
+                                         '--display', display], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('INTER_DEVICE_DELAY=' + expected, self.recorded())
+                self.assertEqual(any('--parallel --target-channel 1' in s for s in self.recorded()),
+                                 expected == '0')
+
     def test_samsung_mixed_preflight_screen_then_hid_then_watch(self):
         self.samsung()
-        self.env.update(FAIL_INFO='3', BT_DEVICE='046D:B042')
+        self.env.pop('INTER_DEVICE_DELAY')
+        self.env.update(FAIL_INFO='3', BT_DEVICE='046D:B042', EXPECT_PARALLEL='1')
         r = self.run_script(outer=True)
         self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
+        self.assertIn('Host change results: keyboard=0 mouse=0', r.stdout)
+        self.assertNotIn('for target host to wake', r.stdout)
         for _ in range(50):
             if 'samsung-cec --watch-return' in self.recorded():
                 break
@@ -130,9 +187,34 @@ print -r -- "${0:t} $*" >> "$CALLS"
         calls = self.recorded()
         self.assertEqual(calls[3], 'samsung-input --dp')
         self.assertEqual(calls[-1], 'samsung-cec --watch-return')
-        self.assertEqual([json.loads(s)[0] for s in calls[:3] + calls[4:-1]],
-                         ['--receiver-info', '--receiver-info', '--bluetooth-info'] * 2 +
-                         ['--receiver-change-host', '--bluetooth-change-host'])
+        self.assertEqual([json.loads(s)[0] for s in calls[:3] + calls[4:7]],
+                         ['--receiver-info', '--receiver-info', '--bluetooth-info'] * 2)
+        self.assertCountEqual([json.loads(s)[0] for s in calls[7:-1]],
+                              ['--receiver-change-host', '--bluetooth-change-host'])
+
+    def test_parallel_reports_either_failure_and_restores_display(self):
+        self.samsung()
+        self.env.update(FAIL_INFO='3', BT_DEVICE='046D:B042', EXPECT_PARALLEL='1')
+        for fail, result in [('FAIL_SWITCH', 'keyboard=1 mouse=0'), ('FAIL_BT_SWITCH', 'keyboard=0 mouse=1')]:
+            with self.subTest(fail=fail):
+                for f in self.root.glob('calls.jsonl*'):
+                    f.unlink()
+                self.env[fail] = '2'
+                r = self.run_script(outer=True)
+                del self.env[fail]
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(result, r.stdout)
+                self.assertEqual(len([s for s in self.recorded() if 'change-host' in s]), 2)
+                self.assertEqual(self.recorded()[-1], 'samsung-cec --restore-mac')
+                self.assertNotIn('samsung-cec --watch-return', self.recorded())
+
+    def test_same_bolt_stays_serial(self):
+        self.samsung()
+        self.env.update(FAIL_SWITCH='2')
+        r = self.run_script(outer=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn('Dispatching keyboard and mouse in parallel', r.stdout)
+        self.assertEqual(len([s for s in self.recorded() if 'change-host' in s]), 1)
 
     def test_samsung_no_logi_only_switches_screen(self):
         self.samsung()

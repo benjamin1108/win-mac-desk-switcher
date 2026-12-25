@@ -201,9 +201,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>
-  <string>7</string>
+  <string>9</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.4.0</string>
+  <string>1.4.2</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>

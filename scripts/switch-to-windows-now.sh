@@ -45,7 +45,7 @@ Options:
 Environment variables with the same names are also supported:
   DISPLAY_INDEX, INPUT_SOURCE, LG_ALT_INPUT_SOURCE, DDC_BACKEND, DDC_METHOD,
   DDC_COMMAND, LOGI_COMMAND, LOGI_ENABLED, LOGI_TARGET_CHANNEL,
-  DISPLAY_FIRST, DRY_RUN, LOG_PATH
+  DISPLAY_FIRST, DRY_RUN, LOG_PATH, INTER_DEVICE_DELAY (seconds, G80SD channel 1: 0; others: 3)
 
 Examples:
   scripts/switch-to-windows-now.sh
@@ -265,6 +265,14 @@ switch_logitech() {
 
   if [[ -z "$LOGI_COMMAND" ]]; then
     local logi_script="$ROOT_DIR/scripts/switch-logitech-to-windows-macos.sh"
+    # DP has already been verified. An explicit wake delay opts back
+    # into the serial keyboard-first path.
+    if [[ "$DDC_METHOD" == samsung && "$LOGI_TARGET_CHANNEL" == 1 && "${INTER_DEVICE_DELAY:-0}" == 0 ]]; then
+      local -x INTER_DEVICE_DELAY=0 LOGI_PARALLEL=1
+      log "INFO" "Parallel keyboard and mouse switch on independent HID interfaces"
+    else
+      log "INFO" "Keyboard to mouse delay: ${INTER_DEVICE_DELAY:-3}s"
+    fi
     if [[ "$DRY_RUN" == "1" ]]; then
       /bin/zsh "$logi_script" --target-channel "$LOGI_TARGET_CHANNEL" --dry-run
       return $?
